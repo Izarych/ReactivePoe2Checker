@@ -4,7 +4,7 @@
   <img src="assets/mark.png" alt="Корги с лупой и Divine Orb" width="160">
 </p>
 
-Легковесный оверлей для Path of Exile 2 с проверкой стоимости предметов и настраиваемыми горячими клавишами.
+Легковесный оверлей для Path of Exile 2 с проверкой стоимости предметов и настраиваемыми горячими клавишами. Связаться со мной в Telegram: [@crywhendie](https://t.me/crywhendie)
 
 **[Скачать установщик для Windows x64](https://github.com/Izarych/ReactivePoe2Checker/releases/latest/download/ReactivePoe2Checker-Setup.exe)**
 
