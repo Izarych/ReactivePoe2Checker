@@ -36,6 +36,8 @@ struct Matrix {
     scale: Vec<f64>,
     mean: Vec<f64>,
     sqrt_weights: Vec<f64>,
+    #[serde(default)]
+    training_conversion_snapshot: serde_json::Value,
 }
 
 fn read(zip: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -52,7 +54,12 @@ fn read(zip: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn convert(archive: &Path, league: &League, guide: &Guide, stage: &Path) -> Result<()> {
+pub(super) fn convert(
+    archive: &Path,
+    league: &League,
+    guide: &Guide,
+    stage: &Path,
+) -> Result<HashMap<String, f64>> {
     let mut zip = ZipArchive::new(File::open(archive)?)?;
     let root = format!("assets/models/{}/", league.id);
     let info: Pack =
@@ -66,6 +73,7 @@ pub(super) fn convert(archive: &Path, league: &League, guide: &Guide, stage: &Pa
         return Err("Incompatible market snapshot".into());
     }
     let ids = trade_ids();
+    let mut divine_rates = HashMap::new();
     let mut budget = 512 << 20;
     for key in info.models {
         if key.is_empty()
@@ -80,6 +88,9 @@ pub(super) fn convert(archive: &Path, league: &League, guide: &Guide, stage: &Pa
         let path = format!("{root}{key}/");
         let model: Model =
             serde_json::from_slice(&read(&mut zip, &format!("{path}model.json"), 1 << 20)?)?;
+        if let Some(rate) = model.knn.divine_rate(&league.league) {
+            divine_rates.insert(key.clone(), rate);
+        }
         let prices = read(&mut zip, &format!("{path}prices.f32"), 400_000)?;
         let data = read(&mut zip, &format!("{path}knn.f32"), budget.min(48 << 20))?;
         budget -= data.len() as u64;
@@ -93,10 +104,24 @@ pub(super) fn convert(archive: &Path, league: &League, guide: &Guide, stage: &Pa
         gz.write_all(&raw)?;
         gz.finish()?;
     }
-    Ok(())
+    Ok(divine_rates)
 }
 
 impl Matrix {
+    fn divine_rate(&self, league: &str) -> Option<f64> {
+        let snapshot = &self.training_conversion_snapshot;
+        let rates = &snapshot["conversions"];
+        if snapshot["schema_version"] != 1
+            || rates["league"] != league
+            || rates["exalted"].as_f64() != Some(1.)
+        {
+            return None;
+        }
+        rates["divine"]
+            .as_f64()
+            .filter(|v| v.is_finite() && *v > 0.)
+    }
+
     fn samples(
         &self,
         ids: &HashMap<String, Vec<String>>,
@@ -177,7 +202,13 @@ mod tests {
             scale: vec![1., 2.],
             sqrt_weights: vec![1., 0.5],
             mean: vec![0., 100.],
+            training_conversion_snapshot: serde_json::json!({
+                "schema_version":1,
+                "conversions":{"league":"One","exalted":1,"divine":336.42}
+            }),
         };
+        assert_eq!(matrix.divine_rate("One"), Some(336.42));
+        assert_eq!(matrix.divine_rate("Two"), None);
         let ids = HashMap::from([("# to maximum life".into(), vec!["explicit.life".into()])]);
         let prices = 55.5f32.to_le_bytes();
         let bytes = [0f32.to_le_bytes(), 5f32.to_le_bytes()].concat();

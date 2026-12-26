@@ -65,9 +65,15 @@ def normalize(name):
     return name.lower().replace("+#", "#").strip()
 
 
-def convert(archive, path, key, templates):
+def convert(archive, path, key, templates, index):
     folder = f"{path}{key}/"
     model = json.loads(archive.read(folder + "model.json"))["knn"]
+    # Each category was converted to Exalted at its own point in time.
+    snapshot = model.get("training_conversion_snapshot") or {}
+    rates = snapshot.get("conversions", {})
+    if (snapshot.get("schema_version") == 1 and rates.get("league") == index["league"]
+            and rates.get("exalted") == 1 and (rates.get("divine") or 0) > 0):
+        index["divine_rates"][key] = rates["divine"]
     names = {normalize(f): i for i, f in enumerate(model["features"])}
     ids = {tid: names[normalize(text)] for text, entries in templates.items()
            if normalize(text) in names for tid, _, _ in entries}
@@ -106,11 +112,11 @@ if __name__ == "__main__":
         index = {"league": manifest["league"]["label"],
                  "trained_at": manifest["league"]["trained_at"],
                  "pack": SHA256, "tables": list(TABLES.values()),
-                 "date": manifest["league"]["trained_at"][:10], "bases": bases}
+                 "date": manifest["league"]["trained_at"][:10], "bases": bases, "divine_rates": {}}
         for name, digest in TABLES.items():
             contents = download(MODELS + name + ".json", digest)
             (OUT / f"{name}.gz").write_bytes(gzip.compress(contents, mtime=0))
         templates = json.loads(gzip.decompress((DATA / "en.json.gz").read_bytes()))[1]
-        count = sum(convert(archive, path, key, templates) for key in keys)
-        (OUT / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+        count = sum(convert(archive, path, key, templates, index) for key in keys)
+        (OUT / "index.json").write_text(json.dumps(index, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         print(count, "samples,", len(bases), "bases,", len(keys), "models")

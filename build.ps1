@@ -4,7 +4,9 @@ $savedPath = $env:PATH
 Push-Location $PSScriptRoot
 try {
     $env:PATH = "$PSScriptRoot\.tools\bin;$HOME\.cargo\bin;$savedPath"
-    if (!(Test-Path 'market\index.json') -or !(Test-Path 'market\feature_importances_index.gz') -or !(Test-Path 'market\craft_oracle_affix_catalog.gz')) {
+    if (!(Test-Path 'market\index.json') -or !(Test-Path 'market\feature_importances_index.gz') -or
+        !(Test-Path 'market\craft_oracle_affix_catalog.gz') -or
+        !(Select-String -Path 'market\index.json' -SimpleMatch '"divine_rates"' -Quiet)) {
         python tools\prices.py
         if ($LASTEXITCODE) { throw 'Market snapshot failed' }
     }

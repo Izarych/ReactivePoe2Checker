@@ -186,8 +186,8 @@ impl CurrencyIcons {
     }
 
     pub fn price(&self, ui: &mut Ui, price: &Price, color: Color) {
-        const SIZE: f32 = 20.;
-        let value = bold(price.amount.to_string(), SIZE, color);
+        const SIZE: f32 = 17.;
+        let value = bold(price.amount.to_string(), 16., color);
         let currency = price.currency.as_str();
         let index = self.labels.binary_search_by_key(&currency, |&(id, _)| id);
         if let Ok(index) = index {
@@ -202,18 +202,23 @@ impl CurrencyIcons {
             let rect = cell.translate(egui::vec2(0., 1.5));
             ui.painter()
                 .image(self.texture.id(), rect, uv, Color::WHITE);
-            response.union(ui.label(value)).on_hover_ui(|ui| {
-                ui.label(self.labels[index].1);
-                if currency != "exalted"
-                    && let Some(total) = price.exalted
-                {
-                    ui.label(format!("≈ {total:.2} Exalted Orb"));
-                }
-            });
+            response
+                .union(ui.add(egui::Label::new(value).truncate()))
+                .on_hover_ui(|ui| {
+                    ui.label(format!("{} {}", price.amount, self.labels[index].1));
+                    if currency != "exalted"
+                        && let Some(total) = price.exalted
+                    {
+                        ui.label(format!("≈ {total:.2} Exalted Orb"));
+                    }
+                });
         } else {
             // Trade can introduce new currencies between releases.
-            ui.label(value);
-            ui.label(currency);
+            ui.add(
+                egui::Label::new(bold(format!("{} {currency}", price.amount), 14., color))
+                    .truncate(),
+            )
+            .on_hover_text(format!("{} {currency}", price.amount));
         }
     }
 }

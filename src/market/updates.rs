@@ -92,7 +92,7 @@ pub(super) fn current(root: &Path, league: &str) -> (PathBuf, Option<Index>) {
     if let Ok(slot) = fs::read_to_string(dir.join("current"))
         && matches!(slot.as_str(), "a" | "b")
         && let path = dir.join(slot)
-        && let Some(index) = read_index(&path)
+        && let Some(mut index) = read_index(&path)
         && index.league == league
         && bundled
             .as_ref()
@@ -101,6 +101,14 @@ pub(super) fn current(root: &Path, league: &str) -> (PathBuf, Option<Index>) {
             .iter()
             .all(|t| path.join(format!("{t}.gz")).is_file())
     {
+        // A cache built by an earlier release may lack the rate metadata.
+        if index.divine_rates.is_empty()
+            && let Some(base) = bundled
+            && base.league == league
+            && base.pack == index.pack
+        {
+            index.divine_rates = base.divine_rates;
+        }
         return (path, Some(index));
     }
     (root.to_owned(), bundled)
@@ -238,11 +246,12 @@ fn refresh(client: &Client, manifest: &Manifest, root: &Path, league: &str) -> R
             }
         }
         let guide = Guide::load(stage)?;
-        if previous
+        if let Some(previous) = previous
             .as_ref()
-            .is_some_and(|p| p.pack == pack.sha256 && p.trained_at == set.trained_at)
+            .filter(|p| p.pack == pack.sha256 && p.trained_at == set.trained_at)
         {
             // Only the feature tables changed; keep the existing price rows.
+            next.divine_rates.clone_from(&previous.divine_rates);
             for entry in fs::read_dir(&active)? {
                 let path = entry?.path();
                 if path.extension().is_some_and(|e| e == "gz")
@@ -258,7 +267,7 @@ fn refresh(client: &Client, manifest: &Manifest, root: &Path, league: &str) -> R
         } else {
             let archive = stage.join("pack.zip");
             pack.download(client, 96 << 20, File::create_new(&archive)?)?;
-            pack::convert(&archive, &set, &guide, stage)?;
+            next.divine_rates = pack::convert(&archive, &set, &guide, stage)?;
             fs::remove_file(archive)?;
         }
         let categories: std::collections::HashSet<_> = fs::read_dir(stage)?
@@ -391,6 +400,7 @@ mod tests {
         old.trained_at = DateTime::UNIX_EPOCH;
         old.tables = Default::default();
         old.pack.clear();
+        old.divine_rates.clear();
         fs::write(root.path().join("index.json"), serde_json::to_vec(&old)?)?;
         market.root = root.path().to_owned();
         market.select(&league);
@@ -403,6 +413,7 @@ mod tests {
         market.rate(&league, &mut item);
         let q = market.estimate(&league, &item)?;
         assert!(q.median > 0.);
+        assert!(q.divine_rate.is_some_and(|rate| rate > 0.));
         assert_eq!(item.stats[0].rating.unwrap().badge, Badge::Diamond);
         assert!(!check(root.path(), &league)?);
         assert!(!remaining(&cache(root.path(), &league)).is_zero());

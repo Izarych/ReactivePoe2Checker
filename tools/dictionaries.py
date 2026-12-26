@@ -70,6 +70,11 @@ def generate(lang):
         "level": texts["itemPropertyLevel"],
         "ilvl": texts["itemPropertyItemLevel"],
         "quality": texts["itemPropertyQuality"],
+        "armour": texts["itemPropertyArmour"],
+        "evasion": texts["itemPropertyEvasionRating"],
+        "shield": texts["itemPropertyEnergyShield"],
+        "sockets": texts["itemPropertySockets"],
+        "requires": texts["itemPropertyRequires"].rstrip(":： "),
         "tier": texts["itemPropertyMapTier"],
         "corrupted": texts["itemPropertyCorrupted"],
         "unidentified": texts["itemPropertyUnidentified"],
@@ -122,5 +127,5 @@ if __name__ == "__main__":
         by_stat = {i["id"]: i["text"] for i in en_stats}
         headers = list(pool.map(generate, LANGUAGES))
     (OUT / "languages.json").write_text(
-        json.dumps(headers, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        json.dumps(headers, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"
     )

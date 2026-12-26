@@ -23,6 +23,8 @@ struct Index {
     pack: String,
     tables: [String; 2],
     bases: HashMap<String, String>,
+    #[serde(default)]
+    divine_rates: HashMap<String, f64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -40,6 +42,7 @@ pub struct Market {
 
 pub struct Estimate {
     pub median: f64,
+    pub divine_rate: Option<f64>,
     pub prices: Vec<f64>,
     pub date: String,
     pub approximate: bool,
@@ -149,25 +152,27 @@ impl Market {
 
     pub fn estimate(&mut self, league: &str, item: &Item) -> Result<Estimate, &'static str> {
         self.load(league, item)?;
-        let samples = &self.loaded.as_ref().unwrap().1;
+        let (category, samples) = self.loaded.as_ref().unwrap();
         let index = self.index.as_ref().unwrap();
-        samples.compare(item, &index.date)
+        let mut estimate = samples.compare(item, &index.date)?;
+        estimate.divine_rate = index.divine_rates.get(category).copied();
+        Ok(estimate)
     }
 }
 
 impl Samples {
     fn compare(&self, item: &Item, date: &str) -> Result<Estimate, &'static str> {
         let mut filters = Vec::new();
-        let mut missing = false;
+        let mut missing = item.details.iter().any(|s| s.selected);
         let mut original = true;
         for stat in item
             .stats
             .iter()
             .filter(|s| s.selected && s.id != "map_filters.map_tier")
         {
-            original &= stat.min == stat.value;
+            original &= stat.min == stat.value && stat.max.is_none();
             if let Some(id) = self.0.get(&stat.id) {
-                filters.push((*id, stat.min, stat.value.unwrap_or(1.0)));
+                filters.push((*id, stat.min, stat.max, stat.value.unwrap_or(1.0)));
             } else {
                 missing = true;
             }
@@ -188,10 +193,13 @@ impl Samples {
             let mut distance = 0.0;
             let mut worst = 0.0_f64;
             let mut shortfall = 0.0;
-            for &(id, min, target) in &filters {
+            for &(id, min, max, target) in &filters {
                 let Some(&(_, value)) = row.iter().find(|(i, _)| *i == id) else {
                     continue 'sample;
                 };
+                if max.is_some_and(|max| value > max) {
+                    continue 'sample;
+                }
                 if let Some(min) = min
                     && value < min
                 {
@@ -229,7 +237,13 @@ impl Samples {
         }
         // Include ties at the cutoff: source rows can be ordered by price.
         matches.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let cutoff = matches[matches.len().min(20) - 1].0;
+        let mut cutoff = matches[matches.len().min(20) - 1].0;
+        // Avoid padding a good group with substantially stronger rolls just to
+        // reach twenty items. Distances are sums of squared relative deviations.
+        let close = filters.len() as f64 * 0.20_f64.powi(2);
+        if matches.len() >= 5 && matches[4].0 <= close {
+            cutoff = cutoff.min(close);
+        }
         let mut prices: Vec<_> = matches
             .into_iter()
             .take_while(|(d, _)| *d <= cutoff)
@@ -240,6 +254,7 @@ impl Samples {
         let median = (prices[mid] + prices[(prices.len() - 1) / 2]) / 2.0;
         Ok(Estimate {
             median,
+            divine_rate: None,
             prices,
             date: date.into(),
             approximate,
@@ -251,6 +266,47 @@ impl Samples {
 mod tests {
     use super::*;
     use crate::item::Parser;
+
+    #[test]
+    fn comparable_rolls_are_not_diluted_by_expensive_outliers() {
+        let item = Parser::default()
+            .parse("Rarity: Rare\nGold Ring\n--------\n+80 to maximum Life")
+            .unwrap();
+        let mut samples = Samples(
+            HashMap::from([(item.stats[0].id.clone(), 1)]),
+            (0..5)
+                .map(|i| Row(10. + i as f64, vec![(1, 80. + i as f64)]))
+                .collect(),
+        );
+        samples
+            .1
+            .extend((0..15).map(|_| Row(1000., vec![(1, 130.)])));
+        let q = samples.compare(&item, "").unwrap();
+        assert_eq!(q.prices.len(), 5);
+        assert_eq!(q.median, 12.);
+    }
+
+    #[test]
+    #[ignore = "requires the bundled StashSage tables"]
+    fn hybrid_gloves_snapshot() {
+        let mut market = Market::new();
+        let league = market.league().unwrap().to_string();
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/talons.txt"))
+            .unwrap();
+        market.rate(&league, &mut item);
+        item.select_best();
+        let q = market.estimate(&league, &item).unwrap();
+        let rate = q.divine_rate.unwrap();
+        println!(
+            "{}: {} observations, {} ex, {} ex/div",
+            q.date,
+            q.prices.len(),
+            q.median,
+            rate
+        );
+        assert!((q.median / rate - 1.).abs() < 0.005);
+    }
 
     #[test]
     fn nearby_comparisons_leave_search_values_untouched() {

@@ -11,6 +11,11 @@ struct Labels {
     level: String,
     ilvl: String,
     quality: String,
+    armour: String,
+    evasion: String,
+    shield: String,
+    sockets: String,
+    requires: String,
     tier: String,
     corrupted: String,
     unidentified: String,
@@ -83,6 +88,7 @@ pub struct Item {
     pub scout: Option<u32>,
     pub corrupted: bool,
     pub stats: Vec<Stat>,
+    pub details: Vec<Stat>,
     pub unmatched: Vec<String>,
     pub original: String,
 }
@@ -92,9 +98,11 @@ pub struct Stat {
     pub id: String,
     pub selected: bool,
     pub min: Option<f64>,
+    pub max: Option<f64>,
     pub value: Option<f64>,
     pub tier: Option<u8>,
     pub ranges: Vec<(f64, f64)>,
+    pub parts: Vec<(String, Option<u8>)>,
     pub rating: Option<Rating>,
     priority: u8,
 }
@@ -122,18 +130,107 @@ impl Stat {
             id: id.into(),
             selected: false,
             min: value,
+            max: None,
             value,
             tier: None,
             ranges: vec![],
+            parts: vec![],
             rating: None,
             priority,
         }
     }
+
+    // Advanced copy splits a hybrid and a pure affix into separate lines.
+    // Trade filters one combined value for a given domain and stat ID.
+    fn combine(&mut self, other: Stat) {
+        let mut totals = values(&self.label);
+        let extra = values(&other.label);
+        if !(1..=2).contains(&totals.len())
+            || totals.len() != extra.len()
+            || NUMBER.find_iter(&self.label).count() != totals.len()
+        {
+            return;
+        }
+        for (total, add) in totals.iter_mut().zip(extra) {
+            *total = ((*total + add) * 10000.).round() / 10000.;
+        }
+        if self.parts.is_empty() {
+            self.parts.push((self.label.clone(), self.tier.take()));
+        }
+        self.parts.push((other.label, other.tier));
+        self.ranges.extend(other.ranges);
+        self.value = Some(totals.iter().sum::<f64>() / totals.len() as f64);
+        self.min = self.value;
+        let mut numbers = totals.into_iter();
+        self.label = NUMBER
+            .replace_all(&self.label, |c: &regex::Captures<'_>| {
+                let v = numbers.next().unwrap();
+                let text = if c[0].starts_with('+') {
+                    format!("{v:+}")
+                } else {
+                    v.to_string()
+                };
+                if c[0].contains(',') {
+                    text.replace('.', ",")
+                } else {
+                    text
+                }
+            })
+            .into_owned();
+    }
+
+    pub fn reset_range(&mut self) {
+        if self.id == "req_filters.lvl" {
+            self.min = None;
+            self.max = self.value;
+        } else {
+            self.min = self.value;
+            // A lower bound of zero alone would match every quality.
+            self.max = (self.id == QUALITY && self.value == Some(0.)).then_some(0.);
+        }
+    }
+
+    fn elemental_resistances(&self) -> u8 {
+        match self.id.split_once(".stat_").map(|(_, key)| key) {
+            Some(
+                "3372524247" | "4220027924" | "1671376347" | "3393628375" | "3465022881"
+                | "378817135",
+            ) => 1,
+            Some("2915988346" | "3441501978" | "4277795662") => 2,
+            Some("2901986750") => 3,
+            _ => 0,
+        }
+    }
 }
 
+pub const TOTAL_RES: &str = "pseudo.pseudo_total_elemental_resistance";
+pub const ILVL: &str = "type_filters.ilvl";
+pub const QUALITY: &str = "type_filters.quality";
+
 impl Item {
+    pub fn use_total_resistance(&mut self) {
+        for stat in &mut self.stats {
+            if stat.elemental_resistances() > 0 {
+                stat.selected = false;
+            }
+        }
+    }
+
+    pub fn can_relax(&self) -> bool {
+        self.stats
+            .iter()
+            .chain(self.details.iter().filter(|s| s.id == TOTAL_RES))
+            .any(|s| s.selected && s.min.is_some())
+    }
+
     pub fn relax_selected(&mut self) {
-        for stat in self.stats.iter_mut().filter(|s| s.selected) {
+        // The base's item level, quality and sockets are independent constraints.
+        for stat in self
+            .stats
+            .iter_mut()
+            .chain(self.details.iter_mut().filter(|s| s.id == TOTAL_RES))
+            .filter(|s| s.selected)
+        {
             if let Some(min) = &mut stat.min {
                 let relaxed = *min - min.abs() * 0.1;
                 *min = if min.fract() == 0.0 {
@@ -146,6 +243,10 @@ impl Item {
     }
 
     pub fn select_best(&mut self) {
+        for detail in &mut self.details {
+            detail.selected = false;
+            detail.reset_range();
+        }
         let mut stats = self.stats.iter_mut().collect::<Vec<_>>();
         stats.sort_by_key(|s| {
             let badge = s.rating.map(|r| r.badge).unwrap_or_default();
@@ -155,7 +256,7 @@ impl Item {
         for (i, stat) in stats.into_iter().enumerate() {
             stat.selected = i < 3
                 && (stat.priority >= 50 || stat.rating.is_some_and(|r| r.badge != Badge::None));
-            stat.min = stat.value;
+            stat.reset_range();
         }
     }
 }
@@ -163,6 +264,12 @@ impl Item {
 fn property(line: &str) -> Option<(&str, &str)> {
     line.split_once([':', '：'])
         .map(|(k, v)| (k.trim(), v.trim()))
+}
+
+fn quality_label(key: &str, label: &str) -> bool {
+    // Catalysts add a modifier family, e.g. "Quality (Physical Modifiers)".
+    key.strip_prefix(label)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.trim_start().starts_with(['(', '（']))
 }
 
 fn values(line: &str) -> Vec<f64> {
@@ -306,6 +413,7 @@ impl Parser {
             },
             corrupted: lines.contains(&labels.corrupted.as_str()),
             stats: vec![],
+            details: vec![],
             unmatched: vec![],
             original: input.trim().into(),
         };
@@ -316,13 +424,18 @@ impl Parser {
         });
         let mut kind = "explicit";
         let mut tier = None;
+        let mut group = 0;
+        let mut groups = HashMap::new();
         for &raw in body {
             if raw.starts_with("--------") {
                 kind = "explicit";
                 tier = None;
+                group = 0;
+                groups.clear();
                 continue;
             }
             if raw.starts_with('{') {
+                group += 1;
                 kind = modifier_kind(raw);
                 tier = TIER.captures(raw).and_then(|c| c[1].parse().ok());
                 continue;
@@ -330,10 +443,24 @@ impl Parser {
             let cleaned = ROLL_RANGE.replace_all(raw, "$1");
             let line = cleaned.as_ref();
             if let Some((key, raw)) = property(line) {
+                let gear = matches!(rarity, "Rare" | "Magic" | "Normal" | "Unique");
                 let field = if key == labels.ilvl {
-                    "type_filters.ilvl"
-                } else if key == labels.quality {
-                    "type_filters.quality"
+                    ILVL
+                } else if quality_label(key, &labels.quality) {
+                    QUALITY
+                } else if gear && key == labels.armour {
+                    "equipment_filters.ar"
+                } else if gear && key == labels.evasion {
+                    "equipment_filters.ev"
+                } else if gear && key == labels.shield {
+                    "equipment_filters.es"
+                } else if equipment && key == labels.sockets {
+                    "equipment_filters.rune_sockets"
+                } else if gear
+                    && (key == labels.level
+                        || (key == labels.requires && raw.starts_with(&labels.level)))
+                {
+                    "req_filters.lvl"
                 } else if key == labels.tier {
                     "map_filters.map_tier"
                 } else if key == labels.level && rarity == "Gem" {
@@ -341,46 +468,86 @@ impl Parser {
                 } else {
                     continue;
                 };
-                if let Some(v) = values(raw).first()
-                    && !item.stats.iter().any(|s| s.id == field)
+                let value = if field == "equipment_filters.rune_sockets" {
+                    let sockets = raw.chars().filter(|&ch| ch == 'S').count();
+                    (sockets > 0).then_some(sockets as f64)
+                } else {
+                    values(raw).first().copied()
+                };
+                let detail = matches!(field, ILVL | QUALITY | "req_filters.lvl")
+                    || field.starts_with("equipment_filters.");
+                let list = if detail {
+                    &mut item.details
+                } else {
+                    &mut item.stats
+                };
+                if let Some(v) = value
+                    && !list.iter().any(|s| s.id == field)
                 {
-                    let stat = Stat::new(
-                        line,
-                        field,
-                        Some(*v),
-                        if field.starts_with("type_filters.") {
-                            20
-                        } else {
-                            100
-                        },
-                    );
-                    item.stats.push(stat);
+                    list.push(Stat::new(line, field, Some(v), 100));
                 }
                 continue;
             }
             if let Some(mut stat) = modifier(line, dict, equipment, kind) {
-                if !item.stats.iter().any(|s| s.id == stat.id) {
-                    stat.tier = tier;
-                    stat.ranges = ROLL_RANGE
-                        .captures_iter(raw)
-                        .filter_map(|c| {
-                            Some((
-                                c[2].replace(',', ".").parse().ok()?,
-                                c[3].replace(',', ".").parse().ok()?,
-                            ))
-                        })
-                        .collect();
+                stat.tier = tier;
+                stat.ranges = ROLL_RANGE
+                    .captures_iter(raw)
+                    .filter_map(|c| {
+                        Some((
+                            c[2].replace(',', ".").parse().ok()?,
+                            c[3].replace(',', ".").parse().ok()?,
+                        ))
+                    })
+                    .collect();
+                let previous = groups.insert(stat.id.clone(), group);
+                if let Some(existing) = item.stats.iter_mut().find(|s| s.id == stat.id) {
+                    if previous.is_some_and(|last| last > 0 && last != group) {
+                        existing.combine(stat);
+                    }
+                } else {
                     item.stats.push(stat);
                 }
             } else if NUMBER.is_match(line) && !line.starts_with('(') {
                 item.unmatched.push(line.into());
             }
         }
-        item.stats.sort_by_key(|s| match s.id.as_str() {
-            "type_filters.ilvl" => 2,
-            "type_filters.quality" => 1,
-            _ => 0,
-        });
+        // The game omits the Quality line on unmodified items. Still offer
+        // the search control for bases that can be improved.
+        let can_improve = equipment
+            || matches!(
+                item.category.as_deref(),
+                Some(
+                    "accessory.ring"
+                        | "accessory.amulet"
+                        | "flask.life"
+                        | "flask.mana"
+                        | "flask.charm"
+                )
+            )
+            || (rarity == "Gem" && !item.base.starts_with("Uncut "));
+        if can_improve && !item.details.iter().any(|s| s.id == QUALITY) {
+            item.details.push(Stat::new(
+                &format!("{}: 0%", labels.quality),
+                QUALITY,
+                Some(0.),
+                0,
+            ));
+        }
+        let mut elements = 0;
+        let mut total = 0.;
+        for s in &item.stats {
+            let count = s.elemental_resistances();
+            elements += count as usize;
+            total += s.value.unwrap_or_default() * count as f64;
+        }
+        if elements > 1 && total > 0. {
+            item.details.push(Stat::new(
+                "Сумма сопротивлений огню, холоду и молнии",
+                TOTAL_RES,
+                Some(total),
+                0,
+            ));
+        }
         item.select_best();
         Ok(item)
     }
@@ -389,6 +556,132 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_life_is_one_filter_with_both_affixes_and_tiers() {
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/talons.txt"))
+            .unwrap();
+        let life = &item.stats[2];
+        assert_eq!(item.stats.len(), 6);
+        assert_eq!(life.label, "+144 to maximum Life");
+        assert_eq!(life.value, Some(144.));
+        assert_eq!(life.min, Some(144.));
+        assert!(life.selected);
+        assert_eq!(life.tier, None);
+        assert_eq!(
+            life.parts,
+            [
+                ("+46 to maximum Life".into(), Some(1)),
+                ("+98 to maximum Life".into(), Some(4))
+            ]
+        );
+        assert_eq!(life.ranges, [(42., 49.), (80., 99.)]);
+        item.relax_selected();
+        assert_eq!(item.stats[2].min, Some(129.));
+        item.select_best();
+        assert_eq!(item.stats[2].min, Some(144.));
+    }
+
+    #[test]
+    fn keep_domains_separate_and_ignore_duplicate_summary_lines() {
+        let item = Parser::default()
+            .parse(
+                "Rarity: Rare\nGold Ring\n--------\n\
+            +15% to Cold Resistance (implicit)\n--------\n\
+            { Suffix Modifier (Tier: 2) }\n+36% to Cold Resistance\n+36% to Cold Resistance\n\
+            --------\n+36% to Cold Resistance",
+            )
+            .unwrap();
+        assert_eq!(item.stats.len(), 2);
+        assert_eq!(item.stats[0].value, Some(15.));
+        assert_eq!(item.stats[1].value, Some(36.));
+    }
+
+    #[test]
+    fn localized_level_requirements_and_equipment_are_optional() {
+        let item = Parser::default()
+            .parse(
+                "Редкость: Редкий\nПолированные перчатки\n--------\n\
+            Качество: +20%\nБроня: 93\nУклонение: 51\nЭнергетический щит: 21\n--------\n\
+            Требуется: Уровень 54, 37 Сила\n--------\nГнезда: S S\n--------\nУровень предмета: 82",
+            )
+            .unwrap();
+        assert!(item.details.iter().all(|s| !s.selected));
+        let fields: HashMap<_, _> = item
+            .details
+            .iter()
+            .map(|s| (s.id.as_str(), (s.min, s.max)))
+            .collect();
+        assert_eq!(fields[ILVL], (Some(82.), None));
+        assert_eq!(fields["req_filters.lvl"], (None, Some(54.)));
+        assert_eq!(fields["equipment_filters.ar"].0, Some(93.));
+        assert_eq!(fields["equipment_filters.ev"].0, Some(51.));
+        assert_eq!(fields["equipment_filters.es"].0, Some(21.));
+        assert_eq!(fields["equipment_filters.rune_sockets"].0, Some(2.));
+        assert_eq!(fields["type_filters.quality"].0, Some(20.));
+    }
+
+    #[test]
+    fn quality_can_be_selected_even_when_the_game_omits_zero() {
+        let mut parser = Parser::default();
+        for (rarity, base) in [
+            ("Rare", "Hardened Bracers"),
+            ("Normal", "Crude Bow"),
+            ("Magic", "Gold Ring"),
+            ("Unique", "Astramentis"),
+            ("Normal", "Ultimate Mana Flask"),
+            ("Magic", "Thawing Charm"),
+            ("Gem", "Fireball"),
+        ] {
+            let item = parser
+                .parse(&format!("Rarity: {rarity}\n{base}\n--------\n"))
+                .unwrap();
+            let quality = item.details.iter().find(|s| s.id == QUALITY).unwrap();
+            assert!(!quality.selected);
+            assert_eq!((quality.min, quality.max), (Some(0.), Some(0.)));
+        }
+        for (rarity, base) in [
+            ("Rare", "Heavy Belt"),
+            ("Rare", "Broadhead Quiver"),
+            ("Rare", "Ruby"),
+            ("Currency", "Divine Orb"),
+            ("Gem", "Uncut Skill Gem"),
+        ] {
+            let item = parser
+                .parse(&format!("Rarity: {rarity}\n{base}\n--------\n"))
+                .unwrap();
+            assert!(!item.details.iter().any(|s| s.id == QUALITY), "{base}");
+        }
+    }
+
+    #[test]
+    fn catalyst_and_gem_quality_stay_separate_from_modifiers() {
+        let mut parser = Parser::default();
+        for input in [
+            "Rarity: Rare\nGold Ring\n--------\nQuality (Physical Modifiers): +18% (augmented)",
+            "Редкость: Редкий\nКольцо с аметистом\n--------\nКачество (здоровье): +18%",
+            "Rarity: Gem\nFireball\n--------\nLevel: 19\nQuality: +18%",
+        ] {
+            let mut item = parser.parse(input).unwrap();
+            assert!(!item.stats.iter().any(|s| s.id == QUALITY));
+            let mut fields = item.details.iter_mut().filter(|s| s.id == QUALITY);
+            let quality = fields.next().unwrap();
+            assert!(fields.next().is_none());
+            assert!(!quality.selected);
+            assert_eq!(quality.min, Some(18.));
+            quality.selected = true;
+            quality.min = Some(15.);
+            quality.max = Some(20.);
+            item.relax_selected();
+            let quality = item.details.iter().find(|s| s.id == QUALITY).unwrap();
+            assert_eq!((quality.min, quality.max), (Some(15.), Some(20.)));
+            item.select_best();
+            let quality = item.details.iter().find(|s| s.id == QUALITY).unwrap();
+            assert!(!quality.selected);
+            assert_eq!((quality.min, quality.max), (Some(18.), None));
+        }
+    }
 
     #[test]
     fn advanced_gloves_keep_values_and_pick_life_and_resistances() {
@@ -403,7 +696,8 @@ mod tests {
             --------\r\nNote: ~price 1 divine";
         let item = Parser::default().parse(input).unwrap();
         assert!(item.unmatched.is_empty());
-        assert_eq!(item.stats.len(), 7);
+        assert_eq!(item.stats.len(), 6);
+        assert_eq!(item.details.len(), 4);
         assert_eq!(item.stats[0].id, "explicit.stat_53045048");
         assert_eq!(item.stats[1].id, "explicit.stat_124859000");
         assert_eq!(item.stats[1].label, "41% increased Evasion Rating");

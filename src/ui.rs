@@ -19,6 +19,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod filters;
+#[cfg(test)]
+mod tests;
+
 enum UpdateCheck {
     Idle,
     Background,
@@ -51,7 +55,7 @@ pub struct Checker {
     sort: Sort,
     currency: Currency,
     trade_mode: TradeMode,
-    exact_base: bool,
+    filters: trade::Filters,
     error: Option<String>,
     start_hidden: bool,
     choosing_league: bool,
@@ -87,6 +91,17 @@ fn add_font(ctx: &egui::Context, language: &str) {
             egui::FontData::from_owned(bytes),
             families,
         ));
+    }
+}
+
+// Sellers can use another script even when the game client is English.
+fn account_font(c: char) -> Option<&'static str> {
+    match c {
+        '\u{ac00}'..='\u{d7af}' | '\u{3130}'..='\u{318f}' => Some("ko"),
+        '\u{3040}'..='\u{30ff}' => Some("ja"),
+        '\u{3400}'..='\u{9fff}' => Some("zh"),
+        '\u{0e00}'..='\u{0e7f}' => Some("th"),
+        _ => None,
     }
 }
 
@@ -162,7 +177,7 @@ impl Checker {
             item: None,
             quote: None,
             estimate: None,
-            exact_base: true,
+            filters: trade::Filters::default(),
             error,
             start_hidden,
             choosing_league,
@@ -218,7 +233,7 @@ impl Checker {
                 self.market.rate(&league, &mut item);
                 item.select_best();
                 self.item = Some(item);
-                self.exact_base = true;
+                self.filters = trade::Filters::default();
                 self.sort = Sort::default();
                 self.currency = self.draft.currency;
                 self.trade_mode = self.draft.trade_mode;
@@ -237,7 +252,7 @@ impl Checker {
             league: self.league().to_owned(),
             filters: trade::query(
                 self.item.as_ref().unwrap(),
-                self.exact_base,
+                &self.filters,
                 self.currency,
                 self.trade_mode,
             ),
@@ -355,7 +370,28 @@ impl Checker {
                 }
             }
         }
-        self.search.update();
+        if let Some(rows) = self.search.update() {
+            if let Some(rate) = rows.divine_rate
+                && let Some(league) = self
+                    .leagues
+                    .iter_mut()
+                    .find(|l| l.value == self.draft.league && l.base_currency_api_id == "exalted")
+            {
+                // Reuse the quote from this page for the next local estimate.
+                league.divine_price = Some(rate);
+            }
+            for language in rows
+                .prices
+                .iter()
+                .filter_map(|p| p.account.as_deref())
+                .flat_map(str::chars)
+                .filter_map(account_font)
+            {
+                if self.fonts.insert(language) {
+                    add_font(&self.window.ctx, language);
+                }
+            }
+        }
     }
 
     fn persist(&mut self) -> bool {
@@ -466,6 +502,24 @@ impl Checker {
             ui.image((self.logo.id(), vec2(34., 34.)));
             ui.label(bold("Reactive", 19., TEXT));
             ui.label(bold("POE 2", 11., p.accent));
+            let mut caption_end = None;
+            if self.item.is_some() {
+                let width = (ui.available_width() - if self.release.is_some() {211.} else {135.}).max(0.);
+                if width > 50. {
+                    // HTCAPTION intercepts mouse moves. Leave the league in the client
+                    // area so Windows delivers the hover needed for its database date.
+                    ui.allocate_ui_with_layout(vec2(width,20.), Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
+                        ui.set_width(width);
+                        let label = ui.add(egui::Label::new(hint(self.league())).truncate());
+                        caption_end = Some(label.rect.left());
+                        let tip = match self.market.date(self.league()) {
+                            Some(date) => format!("{}\nЛокальная база StashSage · {date}", self.league()),
+                            None => self.league().into(),
+                        };
+                        label.on_hover_text(tip);
+                    });
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close = ui.add(egui::Button::new(RichText::new("×").size(20.)).frame(false))
                     .on_hover_text("Скрыть · Esc");
@@ -480,7 +534,7 @@ impl Checker {
                         self.clear_item();
                         self.window.position(None);
                     }
-                    settings.rect.left()
+                    caption_end.unwrap_or(settings.rect.left())
                 } else {
                     let version = ui.label(hint(format!("v{}", update::VERSION)))
                         .on_hover_text("This product isn't affiliated with or endorsed by Grinding Gear Games in any way.");
@@ -652,40 +706,45 @@ impl Checker {
             .iter()
             .find(|l| l.value == league && l.base_currency_api_id == "exalted")
             .and_then(|l| l.divine_price);
-        let mut prefix = "≈";
-        let (price, tip) = if let State::Done(rows) = &self.search.state
-            && let Some(median) = rows.median_exalted()
+        let unchanged = self.filters.rarity(item) == item.rarity;
+        let (label, tip) = if let State::Done(rows) = &self.search.state
+            && let Some(label) = listing_price(rows, false)
         {
             (
-                median,
+                label,
                 format!("Медиана цен · объявлений: {}", rows.prices.len()),
             )
-        } else if let Some(Ok(value)) = &self.quote {
-            (*value, "Цена за единицу, без поправки на роллы".into())
-        } else if let Some(q) = &self.estimate {
+        } else if let State::Done(rows) = &self.search.state
+            && let Some(label) = listing_price(rows, true)
+        {
             (
-                q.median,
+                label,
+                "Самая низкая цена среди показанных предложений".into(),
+            )
+        } else if unchanged && let Some(Ok(value)) = &self.quote {
+            (
+                price_text(*value, div, false),
+                "Цена за единицу, без поправки на роллы".into(),
+            )
+        } else if unchanged && let Some(q) = &self.estimate {
+            (
+                price_text(q.median, q.divine_rate.or(div), false),
                 format!(
                     "Медиана по категории · {} похожих · {}\n{}",
                     q.prices.len(),
                     q.date,
                     if q.approximate {
-                        "По близким значениям доступных свойств. На Trade минимумы точные."
+                        "Приблизительно по доступным свойствам. На Trade учитываются все фильтры."
                     } else {
                         "Точная база и осквернение применяются в поиске."
                     }
                 ),
             )
-        } else if let State::Done(rows) = &self.search.state
-            && let Some(lowest) = rows.lowest_exalted()
-        {
-            prefix = "от";
-            (
-                lowest,
-                "Самая низкая цена среди показанных предложений".into(),
-            )
         } else if matches!(self.search.state, State::Loading)
-            || (item.scout.is_some() && self.quote.is_none() && self.league_error.is_none())
+            || (unchanged
+                && item.scout.is_some()
+                && self.quote.is_none()
+                && self.league_error.is_none())
         {
             ui.spinner();
             return;
@@ -693,25 +752,22 @@ impl Checker {
             ui.label(hint("Нет оценки"));
             return;
         };
-        let text = if let Some(rate) = div.filter(|d| *d > 0. && price >= *d) {
-            format!("{prefix} {:.2} div", price / rate)
-        } else {
-            format!("{prefix} {price:.2} ex")
-        };
+        let (text, equivalent) = label;
         ui.label(bold(text, 20., p.accent))
-            .on_hover_text(format!("{price:.2} ex\n{tip}"));
+            .on_hover_text(if let Some(ex) = equivalent {
+                format!("{ex:.2} ex\n{tip}")
+            } else {
+                tip
+            });
     }
 
     fn item_ui(&mut self, ui: &mut Ui, p: Palette) {
-        let item = self.item.as_ref().unwrap();
-        let name_color = match item.rarity.as_str() {
-            "Unique" => Color32::from_rgb(242, 154, 87),
-            "Rare" => GOLD,
-            "Magic" => Color32::from_rgb(151, 165, 255),
-            _ => TEXT,
-        };
-        card(p).show(ui, |ui| {
+        let mut stats_changed = false;
+        let mut filters_changed = false;
+        ui.spacing_mut().item_spacing.y = 5.;
+        card(p).inner_margin(9).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let item = self.item.as_ref().unwrap();
             ui.horizontal(|ui| {
                 let width = ui.available_width() - 155.;
                 ui.allocate_ui_with_layout(
@@ -719,63 +775,41 @@ impl Checker {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_width(width);
-                        ui.add(egui::Label::new(bold(&item.title, 20., name_color)).truncate())
-                            .on_hover_text(&item.original);
+                        ui.add(
+                            egui::Label::new(bold(&item.title, 19., filters::color(&item.rarity)))
+                                .truncate(),
+                        )
+                        .on_hover_text(&item.original);
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.preview(ui, item, p)
                 });
             });
-            ui.horizontal(|ui| {
-                ui.label(hint(&item.base));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let label = ui.label(hint(self.league()));
-                    if item.rarity == "Rare"
-                        && let Some(date) = self.market.date(self.league())
-                    {
-                        label.on_hover_text(format!("Локальная база StashSage · {date}"));
-                    }
-                });
-            });
+            stats_changed |= filters::item(ui, self.item.as_mut().unwrap(), &mut self.filters, p);
         });
         let item = self.item.as_mut().unwrap();
-        let mut stats_changed = false;
-        let mut filters_changed = false;
         let mut relax = false;
         let mut run = false;
         ui.horizontal(|ui| {
             ui.label(bold("Свойства", 15., TEXT));
             if ui
                 .small_button("Авто")
-                .on_hover_text("Сбросить минимумы, выбрать важные свойства и запустить поиск")
+                .on_hover_text("Вернуть редкость и значения предмета, выбрать важные свойства и запустить поиск")
                 .clicked()
             {
                 item.select_best();
+                self.filters.rarity = None;
                 stats_changed = true;
                 run = true;
             }
             if ui.small_button("Снять все").clicked() {
                 item.stats.iter_mut().for_each(|s| s.selected = false);
+                item.details.iter_mut().for_each(|s| s.selected = false);
                 stats_changed = true;
             }
-            if item.category.is_some() {
-                let label = if self.exact_base {
-                    "Точная база"
-                } else {
-                    "Весь класс"
-                };
-                if ui
-                    .small_button(label)
-                    .on_hover_text("Переключить поиск между базой и классом предмета")
-                    .clicked()
-                {
-                    self.exact_base = !self.exact_base;
-                    filters_changed = true;
-                }
-            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(hint("Минимум"));
+                ui.label(hint(if item.stats.iter().any(|s| s.max.is_some()) {"Диапазон"} else {"Минимум"}));
                 if !item.unmatched.is_empty() {
                     ui.add(
                         egui::Label::new(hint(format!("Вне фильтров: {}", item.unmatched.len())))
@@ -785,18 +819,25 @@ impl Checker {
                 }
             });
         });
-        let max_height = (ui.available_height() - 260.).max(76.);
+        // Reserve space for the controls and at least three offers on a normal window.
+        // Fit full rows before showing a scrollbar, including when detail chips wrap.
+        let compact = item.stats.len() >= 6;
+        let gap = if compact { 2. } else { 3. };
+        let pitch = if compact { 28. } else { 32. };
+        let visible = ((ui.available_height() - 232. + gap) / pitch)
+            .floor()
+            .max(2.);
+        let max_height = visible * pitch - gap;
         egui::ScrollArea::vertical()
             .id_salt(("stats", &item.title))
             .max_height(max_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let compact = item.stats.len() > 7;
                 let badges = item
                     .stats
                     .iter()
                     .any(|s| s.rating.is_some_and(|r| r.badge != Badge::None));
-                ui.spacing_mut().item_spacing.y = if compact { 1. } else { 3. };
+                ui.spacing_mut().item_spacing.y = gap;
                 ui.spacing_mut().interact_size.y = 20.;
                 ui.spacing_mut().button_padding.y = if compact { 0. } else { 2. };
                 for (i, stat) in item.stats.iter_mut().enumerate() {
@@ -821,8 +862,7 @@ impl Checker {
         ui.horizontal(|ui| {
             let width = ui.available_width();
             let loading = matches!(self.search.state, State::Loading);
-            let can_relax = item.stats.iter().any(|s| s.selected && s.min.is_some());
-            ui.add_enabled_ui(!loading && can_relax, |ui| {
+            ui.add_enabled_ui(!loading && item.can_relax(), |ui| {
                 relax = ui
                     .add_sized([70., 35.], egui::Button::new(bold("−10%", 14., p.accent)))
                     .on_hover_text("Снизить минимумы выбранных свойств на 10% и сразу искать")
@@ -852,16 +892,16 @@ impl Checker {
             }
             ui.ctx().request_repaint();
         }
-        ui.separator();
-        let previous_sort = self.sort;
+        let (previous_sort, previous_period) = (self.sort, self.filters.listed);
         listings_ui(
             ui,
             p,
             &self.search.state,
             &mut self.currency_icons,
             &mut self.sort,
+            &mut self.filters.listed,
         );
-        run |= previous_sort != self.sort;
+        run |= previous_sort != self.sort || previous_period != self.filters.listed;
         if run || open || copy {
             let request = self.request();
             if open || copy {
@@ -881,6 +921,43 @@ impl Checker {
             }
         }
     }
+}
+
+type DisplayPrice = (String, Option<f64>);
+
+fn amount(value: f64) -> String {
+    format!("{value:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .into()
+}
+
+fn price_text(exalted: f64, divine: Option<f64>, minimum: bool) -> DisplayPrice {
+    let prefix = if minimum { "от" } else { "≈" };
+    if let Some(rate) = divine.filter(|&d| d > 0. && exalted / d >= 0.995) {
+        (
+            format!("{prefix} {} div", amount(exalted / rate)),
+            Some(exalted),
+        )
+    } else {
+        (format!("{prefix} {} ex", amount(exalted)), None)
+    }
+}
+
+fn listing_price(rows: &listings::Results, minimum: bool) -> Option<DisplayPrice> {
+    if let Some(value) = rows.native_divine(minimum) {
+        let prefix = if minimum { "от" } else { "≈" };
+        return Some((
+            format!("{prefix} {} div", amount(value)),
+            rows.divine_rate.map(|r| r * value),
+        ));
+    }
+    let value = if minimum {
+        rows.lowest_exalted()
+    } else {
+        rows.median_exalted()
+    }?;
+    Some(price_text(value, rows.divine_rate, minimum))
 }
 
 fn key_field(ui: &mut Ui, key: &mut String) {
@@ -930,9 +1007,13 @@ fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
 
 fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: bool) -> bool {
     let mut changed = false;
-    let height = if compact { 20. } else { 23. };
+    let height = if compact { 22. } else { 23. };
     let fill = if stat.selected { p.active } else { p.card };
-    let color = if stat.selected { TEXT } else { MUTED };
+    let color = if stat.selected {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(204, 207, 222)
+    };
     egui::Frame::new()
         .fill(fill)
         .corner_radius(6)
@@ -957,15 +1038,27 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                 if let Some(rating) = stat.rating {
                     draw_badge(ui, rect.left_center() + vec2(16., 0.), rating.badge);
                 }
-                let tier_width = if let Some(tier) = stat.tier {
-                    ui.painter().text(
-                        rect.right_center() - vec2(3., 0.),
-                        egui::Align2::RIGHT_CENTER,
-                        format!("T{tier}"),
-                        egui::FontId::proportional(13.),
-                        if tier == 1 { GOLD } else { MUTED },
-                    );
-                    29.
+                let tiers = if stat.parts.is_empty() {
+                    stat.tier.map(|tier| format!("T{tier}"))
+                } else {
+                    let parts = stat
+                        .parts
+                        .iter()
+                        .filter_map(|(_, t)| t.map(|v| format!("T{v}")))
+                        .collect::<Vec<_>>();
+                    (parts.len() == stat.parts.len()).then(|| parts.join("+"))
+                };
+                let tier_width = if let Some(tiers) = tiers {
+                    ui.painter()
+                        .text(
+                            rect.right_center() - vec2(3., 0.),
+                            egui::Align2::RIGHT_CENTER,
+                            tiers,
+                            egui::FontId::proportional(12.),
+                            if stat.tier == Some(1) { GOLD } else { MUTED },
+                        )
+                        .width()
+                        + 11.
                 } else {
                     0.
                 };
@@ -975,7 +1068,14 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                     ),
                     ..egui::text::LayoutJob::simple_singleline(
                         stat.label.clone(),
-                        egui::FontId::proportional(14.),
+                        egui::FontId::new(
+                            14.,
+                            if stat.selected {
+                                egui::FontFamily::Name("semibold".into())
+                            } else {
+                                egui::FontFamily::Proportional
+                            },
+                        ),
                         color,
                     )
                 };
@@ -985,9 +1085,16 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                     line,
                     color,
                 );
+                changed |= filters::range_menu(&response, stat);
                 if response
                     .on_hover_ui(|ui| {
                         ui.label(&stat.label);
+                        for (line, tier) in &stat.parts {
+                            ui.label(match tier {
+                                Some(t) => format!("T{t} · {line}"),
+                                None => line.clone(),
+                            });
+                        }
                         if let Some(rating) = stat.rating
                             && rating.badge != Badge::None
                         {
@@ -1018,6 +1125,9 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                                 .join(", ");
                             ui.label(format!("Диапазон: {ranges}"));
                         }
+                        if stat.value.is_some() {
+                            ui.label(hint("Правая кнопка — задать диапазон поиска"));
+                        }
                     })
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -1025,7 +1135,19 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                     stat.selected = !stat.selected;
                     changed = true;
                 }
-                if let Some(min) = &mut stat.min {
+                if stat.max.is_some() {
+                    let button = ui.add_sized(
+                        [65., height],
+                        egui::Button::new(hint(filters::value_label(stat)))
+                            .truncate()
+                            .fill(p.bg),
+                    );
+                    if button.clicked() {
+                        stat.selected = !stat.selected;
+                        changed = true;
+                    }
+                    changed |= filters::range_menu(&button, stat);
+                } else if let Some(min) = &mut stat.min {
                     ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
                     ui.visuals_mut().override_text_color =
                         Some(if stat.selected { p.accent } else { MUTED });
@@ -1043,18 +1165,29 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
     changed
 }
 
-fn listing_time(ui: &mut Ui, price: &listings::Price, now: chrono::DateTime<chrono::Utc>) {
-    let Some(indexed) = price.indexed else {
-        ui.label(hint("—"));
-        return;
-    };
-    let (label, delay) = listings::age(indexed, now);
-    ui.ctx().request_repaint_after(delay);
-    ui.label(RichText::new(label).size(14.).color(MUTED))
-        .on_hover_ui(|ui| {
-            let local = indexed.with_timezone(&chrono::Local);
-            ui.label(local.format("%d.%m.%Y в %H:%M:%S (UTC%:z)").to_string());
-        });
+fn columns(rect: egui::Rect) -> [egui::Rect; 5] {
+    let mut left = rect.left() + 6.;
+    [78., 39., 39., (rect.width() - 292.).max(40.), 116.].map(|width| {
+        let cell =
+            egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(width, rect.height()));
+        left += width;
+        cell
+    })
+}
+
+fn table_text(ui: &Ui, rect: egui::Rect, text: &str, align: Align, color: Color32) {
+    let line = ui.painter().layout_job(egui::text::LayoutJob {
+        wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 3.),
+        ..egui::text::LayoutJob::simple_singleline(
+            text.to_owned(),
+            egui::FontId::proportional(13.),
+            color,
+        )
+    });
+    let pos = egui::Align2([align, Align::Center])
+        .align_size_within_rect(line.size(), rect)
+        .min;
+    ui.painter().galley(pos, line, color);
 }
 
 fn listings_ui(
@@ -1063,7 +1196,28 @@ fn listings_ui(
     state: &State,
     icons: &mut Option<CurrencyIcons>,
     sort: &mut Sort,
+    listed: &mut usize,
 ) {
+    ui.horizontal(|ui| {
+        ui.label(bold("Предложения", 15., TEXT));
+        if let State::Done(rows) = state {
+            ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().button_padding = vec2(7., 2.);
+            ui.spacing_mut().interact_size.y = 23.;
+            egui::ComboBox::from_id_salt("listed")
+                .width(126.)
+                .selected_text(trade::LISTED[*listed].1)
+                .show_ui(ui, |ui| {
+                    for (i, (_, label)) in trade::LISTED.iter().enumerate() {
+                        ui.selectable_value(listed, i, *label);
+                    }
+                })
+                .response
+                .on_hover_text("Когда выставлен предмет");
+        });
+    });
     match state {
         State::Idle => {}
         State::Loading => {
@@ -1076,50 +1230,167 @@ fn listings_ui(
             ui.colored_label(GOLD, e);
         }
         State::Done(rows) => {
-            ui.horizontal(|ui| {
-                ui.label(bold("Предложения", 15., TEXT));
-                ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (order, label, tip) in [
-                        (Sort::Newest, "По времени", "Сначала новые"),
-                        (Sort::Cheapest, "По цене", "Сначала дешёвые"),
-                    ] {
-                        let button = egui::Button::new(label).small().selected(*sort == order);
-                        if ui.add(button).on_hover_text(tip).clicked() {
-                            *sort = order;
-                        }
-                    }
-                });
-            });
             if rows.prices.is_empty() {
                 ui.label(hint("Нет предложений с ценой"));
                 return;
             }
             let icons = icons.get_or_insert_with(|| CurrencyIcons::new(ui.ctx()));
             let now = chrono::Utc::now();
+            ui.spacing_mut().item_spacing.y = 2.;
+            table_header(ui, p, sort);
             egui::ScrollArea::vertical()
-                .id_salt("listings")
+                .id_salt(("listings", &rows.id))
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(5., 1.);
-                    ui.spacing_mut().interact_size.y = 27.;
+                    ui.spacing_mut().item_spacing = vec2(4., 1.);
+                    ui.spacing_mut().interact_size.y = 23.;
                     for (i, price) in rows.prices.iter().enumerate() {
-                        egui::Frame::new()
-                            .fill(if i % 2 == 0 { p.card } else { p.bg })
-                            .inner_margin(egui::Margin::symmetric(7, 2))
-                            .corner_radius(4)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    icons.price(ui, price, p.accent);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        listing_time(ui, price, now);
-                                    });
-                                });
-                            });
+                        offer_row(ui, p, icons, price, i, now);
                     }
                 });
         }
+    }
+}
+
+fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort) {
+    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    ui.painter().rect_filled(header, 5., p.edge);
+    let [price, level, quality, account, time] = columns(header);
+    table_text(ui, level, "iLvl", Align::Center, TEXT);
+    table_text(ui, quality, "Кач.", Align::Center, TEXT);
+    table_text(
+        ui,
+        account.shrink2(vec2(6., 0.)),
+        "Аккаунт",
+        Align::Min,
+        TEXT,
+    );
+    for (cell, order, label, tip, align) in [
+        (price, Sort::Cheapest, "Цена", "Сначала дешёвые", Align::Min),
+        (
+            time,
+            Sort::Newest,
+            "Выставлено",
+            "Сначала новые",
+            Align::Max,
+        ),
+    ] {
+        let active = *sort == order;
+        let response = ui
+            .interact(cell, ui.id().with(label), Sense::click())
+            .on_hover_text(tip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let title = match (active, order) {
+            (true, Sort::Cheapest) => "Цена ↑",
+            (true, Sort::Newest) => "Выставлено ↓",
+            _ => label,
+        };
+        table_text(
+            ui,
+            cell,
+            title,
+            align,
+            if active || response.hovered() {
+                p.accent
+            } else {
+                TEXT
+            },
+        );
+        if response.clicked() {
+            *sort = order;
+        }
+    }
+}
+
+fn offer_row(
+    ui: &mut Ui,
+    p: Palette,
+    icons: &CurrencyIcons,
+    price: &listings::Price,
+    i: usize,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::hover());
+    ui.painter().rect_filled(
+        row,
+        4.,
+        if response.hovered() {
+            p.active
+        } else if i.is_multiple_of(2) {
+            p.card
+        } else {
+            p.bg
+        },
+    );
+    let [cost, level, quality, account, time] = columns(row);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(cost)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(cost);
+            icons.price(ui, price, p.accent);
+        },
+    );
+    table_text(
+        ui,
+        level,
+        &price.level.map_or("—".into(), |v| v.to_string()),
+        Align::Center,
+        TEXT,
+    );
+    table_text(
+        ui,
+        quality,
+        &price.quality.map_or("—".into(), |v| format!("{v}%")),
+        Align::Center,
+        TEXT,
+    );
+    if !price.description.is_empty() {
+        ui.interact(
+            level.union(quality),
+            response.id.with("info"),
+            Sense::hover(),
+        )
+        .on_hover_text(&price.description);
+    }
+    let seller = price.account.as_deref().unwrap_or("—");
+    let cell = ui.interact(account, response.id.with("account"), Sense::click());
+    table_text(
+        ui,
+        account.shrink2(vec2(6., 0.)),
+        seller,
+        Align::Min,
+        if cell.hovered() { p.accent } else { TEXT },
+    );
+    if let Some(name) = &price.account
+        && cell
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(bold(name, 14., TEXT));
+                ui.label(hint("Нажмите, чтобы скопировать аккаунт"));
+                if !price.description.is_empty() {
+                    ui.separator();
+                    ui.label(&price.description);
+                }
+            })
+            .clicked()
+    {
+        ui.ctx().copy_text(name.clone());
+    }
+    if let Some(indexed) = price.indexed {
+        let (age, delay) = listings::age(indexed, now);
+        ui.ctx().request_repaint_after(delay);
+        table_text(ui, time, &age, Align::Max, Color32::from_rgb(188, 192, 209));
+        ui.interact(time, response.id.with("time"), Sense::hover())
+            .on_hover_text(
+                indexed
+                    .with_timezone(&chrono::Local)
+                    .format("%d.%m.%Y в %H:%M:%S (UTC%:z)")
+                    .to_string(),
+            );
+    } else {
+        table_text(ui, time, "—", Align::Max, MUTED);
     }
 }
 
@@ -1148,7 +1419,7 @@ impl eframe::App for Checker {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if close
-            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || (!egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
             || (self.was_focused && !focused && self.item.is_some())
         {
             self.clear_item();
@@ -1174,9 +1445,9 @@ impl eframe::App for Checker {
         let mut p = self.draft.theme.palette();
         if self.item.is_some() {
             // Blend only the background layers; keep text, icons and controls crisp.
-            p.bg = p.bg.gamma_multiply(0.65);
-            p.card = p.card.gamma_multiply(0.45);
-            p.active = p.active.gamma_multiply(0.72);
+            p.bg = p.bg.gamma_multiply(0.79);
+            p.card = p.card.gamma_multiply(0.83);
+            p.active = p.active.gamma_multiply(0.94);
         }
         let title = egui::TopBottomPanel::top("title")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(12))

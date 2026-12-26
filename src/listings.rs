@@ -2,6 +2,7 @@
 use crate::scout::{RateCache, Rates};
 use chrono::{DateTime, Utc};
 use eframe::egui;
+use regex::Regex;
 use reqwest::{
     Url,
     blocking::{Client, Response},
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -36,11 +37,19 @@ struct Page {
 struct Hit {
     id: String,
     listing: Listing,
+    #[serde(default)]
+    item: Value,
 }
 #[derive(Deserialize)]
 struct Listing {
     price: Option<Price>,
     indexed: Option<String>,
+    account: Option<Account>,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    name: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -51,6 +60,67 @@ pub struct Price {
     pub exalted: Option<f64>,
     #[serde(skip)]
     pub indexed: Option<DateTime<Utc>>,
+    #[serde(skip)]
+    pub account: Option<String>,
+    #[serde(skip)]
+    pub level: Option<u64>,
+    #[serde(skip)]
+    pub quality: Option<i16>,
+    #[serde(skip)]
+    pub description: String,
+}
+
+// Trade uses both plain text and inline links like [Evasion|Evasion Rating].
+fn description(item: &Value) -> String {
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[(?:[^\[\]|]*\|)?([^\[\]]+)\]").unwrap());
+    let mut lines = vec![];
+    for field in ["name", "baseType"] {
+        if let Some(text) = item[field].as_str().filter(|s| !s.is_empty()) {
+            lines.push(text);
+        }
+    }
+    for key in [
+        "implicitMods",
+        "runeMods",
+        "explicitMods",
+        "craftedMods",
+        "fracturedMods",
+    ] {
+        if let Some(mods) = item[key].as_array() {
+            lines.extend(
+                mods.iter()
+                    .filter_map(|m| m.as_str().or_else(|| m["description"].as_str())),
+            );
+        }
+    }
+    LINK.replace_all(&lines.join("\n"), "$1").into_owned()
+}
+
+fn quality(item: &Value) -> Option<i16> {
+    let props = item["properties"].as_array()?;
+    let quality = props
+        .iter()
+        .find(|p| p["type"] == 6 || matches!(p["name"].as_str(), Some("Quality" | "[Quality]")));
+    if let Some(prop) = quality {
+        return prop["values"][0][0]
+            .as_str()?
+            .trim_end_matches('%')
+            .parse()
+            .ok();
+    }
+    // At 0% Trade omits Quality on cut gems and equipment.
+    if item["frameType"] == 4 && props.iter().any(|p| p["type"] == 5) {
+        return Some(0);
+    }
+    props
+        .iter()
+        .any(|p| {
+            matches!(p["type"].as_u64(), Some(9..=18))
+                || (p["type"] == 109
+                    && !matches!(p["name"].as_str(), Some("Quiver" | "Belt" | "Jewel")))
+        })
+        .then_some(0)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +154,14 @@ impl Page {
             .filter_map(|hit| {
                 let mut price = hit.listing.price?;
                 price.indexed = hit.listing.indexed.and_then(|date| date.parse().ok());
+                price.account = hit
+                    .listing
+                    .account
+                    .and_then(|a| a.name)
+                    .filter(|n| !n.trim().is_empty());
+                price.level = hit.item["ilvl"].as_u64().filter(|v| *v > 0);
+                price.quality = quality(&hit.item);
+                price.description = description(&hit.item);
                 price.exalted = rates
                     .get(&price.currency)
                     .map(|rate| price.amount * rate)
@@ -143,9 +221,18 @@ pub struct Results {
     pub id: String,
     pub total: usize,
     pub prices: Vec<Price>,
+    pub divine_rate: Option<f64>,
 }
 
 impl Results {
+    // A native Divine quote stays in Divine, even when Scout is unavailable.
+    pub fn native_divine(&self, minimum: bool) -> Option<f64> {
+        if !self.prices.iter().all(|p| p.currency == "divine") {
+            return None;
+        }
+        summarize(self.prices.iter().map(|p| p.amount).collect(), minimum)
+    }
+
     pub fn lowest_exalted(&self) -> Option<f64> {
         let mut prices = self.prices.iter().map(|p| p.exalted);
         let first = prices.next()??;
@@ -153,17 +240,24 @@ impl Results {
     }
 
     pub fn median_exalted(&self) -> Option<f64> {
-        let mut values = self
+        let values = self
             .prices
             .iter()
             .map(|price| price.exalted)
             .collect::<Option<Vec<_>>>()?;
-        if values.len() < 3 {
-            return None;
-        }
-        values.sort_unstable_by(f64::total_cmp);
-        Some((values[values.len() / 2] + values[(values.len() - 1) / 2]) / 2.)
+        summarize(values, false)
     }
+}
+
+fn summarize(mut values: Vec<f64>, minimum: bool) -> Option<f64> {
+    if minimum {
+        return values.into_iter().min_by(f64::total_cmp);
+    }
+    if values.len() < 3 {
+        return None;
+    }
+    values.sort_unstable_by(f64::total_cmp);
+    Some((values[values.len() / 2] + values[(values.len() - 1) / 2]) / 2.)
 }
 
 #[derive(PartialEq, Clone)]
@@ -258,15 +352,20 @@ impl Search {
         }
     }
 
-    pub fn update(&mut self) {
+    pub fn update(&mut self) -> Option<&Results> {
         while let Ok((id, result)) = self.rx.try_recv() {
             if id == self.generation.load(Ordering::Relaxed) {
                 self.state = match result {
                     Ok(rows) => State::Done(rows),
                     Err(msg) => State::Error(msg),
                 };
+                if let State::Done(rows) = &self.state {
+                    return Some(rows);
+                }
+                break;
             }
         }
+        None
     }
 }
 
@@ -332,6 +431,7 @@ fn fetch(
         id: found.id.clone(),
         total: found.total,
         prices: vec![],
+        divine_rate: None,
     };
     if found.result.is_empty() {
         return Ok(rows);
@@ -348,13 +448,62 @@ fn fetch(
     let page: Page = checked(client.get(url).send(), next)?
         .json()
         .map_err(|_| "Не удалось получить цены")?;
-    rows.prices = page.prices(request.sort, ids, rates.get(client, &request.league));
+    let rates = rates.get(client, &request.league);
+    rows.divine_rate = rates.get("divine").copied();
+    rows.prices = page.prices(request.sort, ids, rates);
     Ok(rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_supports_catalysts_and_unmodified_gems() {
+        let ring = json!({"properties":[
+            {"type":109,"name":"Ring"},
+            {"type":6,"name":"Quality (Physical Modifiers)","values":[["+18%",1]]}
+        ]});
+        assert_eq!(quality(&ring), Some(18));
+        assert_eq!(
+            quality(&json!({"frameType":4,"properties":[{"type":5,"name":"Level"}]})),
+            Some(0)
+        );
+        assert_eq!(
+            quality(&json!({"properties":[{"type":109,"name":"Belt"}]})),
+            None
+        );
+        assert_eq!(
+            quality(&json!({"frameType":5,"properties":[{"type":32}]})),
+            None
+        );
+    }
+
+    #[test]
+    fn seller_and_item_stay_with_price_after_sorting() {
+        let page:Page = serde_json::from_value(json!({"result":[
+            {"id":"expensive", "listing":{"account":{"name":"Ice#1234","lastCharacterName":"Tank"},"price":{"amount":2,"currency":"divine"}},
+                "item":{"name":"Cataclysm Talons","baseType":"Hardened Bracers","ilvl":82,
+                    "properties":[{"name":"[Quality]","type":6,"values":[["+18%",1]]}],
+                    "implicitMods":["+15% to [Resistances|Cold Resistance]"],"explicitMods":[{"description":"+35 to [Dexterity]"}]}},
+            {"id":"cheapest", "listing":{"price":{"amount":1,"currency":"divine"}},
+                "item":{"properties":[{"type":17,"values":[["343",1]]}]}},
+            {"id":"other", "listing":{"account":{"name":"   "},"price":{"amount":3,"currency":"divine"}}}
+        ]})).unwrap();
+        let rows = page.prices(Sort::Cheapest, &[], &Rates::new());
+        assert_eq!(rows[0].quality, Some(0));
+        assert!(rows[0].account.is_none());
+        assert_eq!(rows[1].account.as_deref(), Some("Ice#1234"));
+        assert_eq!(rows[1].level, Some(82));
+        assert_eq!(rows[1].quality, Some(18));
+        assert_eq!(
+            rows[1].description,
+            "Cataclysm Talons\nHardened Bracers\n+15% to Cold Resistance\n+35 to Dexterity"
+        );
+        assert!(rows[2].account.is_none());
+        assert!(rows[2].quality.is_none());
+        assert!(rows[2].level.is_none());
+    }
 
     #[test]
     fn newest_first_even_with_offsets_and_missing_timestamps() {
@@ -418,6 +567,7 @@ mod tests {
         let result = Results {
             id: String::new(),
             total: prices.len(),
+            divine_rate: rates.get("divine").copied(),
             prices,
         };
         assert_eq!(result.median_exalted(), Some(30.));
@@ -473,6 +623,7 @@ mod tests {
         let result = Results {
             id: String::new(),
             total: prices.len(),
+            divine_rate: rates.get("divine").copied(),
             prices,
         };
         assert_eq!(result.median_exalted(), None);
@@ -524,7 +675,12 @@ mod tests {
         item.relax_selected();
         let req = Request {
             league: "Conquerors of Wraeclast".into(),
-            filters: trade::query(&item, true, Currency::ExaltedDivine, TradeMode::default()),
+            filters: trade::query(
+                &item,
+                &trade::Filters::default(),
+                Currency::ExaltedDivine,
+                TradeMode::default(),
+            ),
             sort: Sort::default(),
         };
         let result = fetch(
@@ -534,7 +690,12 @@ mod tests {
             &mut RateCache::default(),
         )
         .unwrap();
-        println!("{} matches, {:?}", result.total, result.prices);
+        println!(
+            "{} matches, {} prices, {} accounts",
+            result.total,
+            result.prices.len(),
+            result.prices.iter().filter(|p| p.account.is_some()).count()
+        );
         assert!(
             result
                 .prices

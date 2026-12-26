@@ -1,0 +1,26 @@
+Item Class: Gloves
+Rarity: Rare
+Cataclysm Talons
+Hardened Bracers
+--------
+Evasion Rating: 343 (augmented)
+--------
+Requires: Level 65, 92 Dex
+--------
+Sockets: S
+--------
+Item Level: 82
+--------
+{ Prefix Modifier "Phased" (Tier: 2) }
++119(117-146) to Evasion Rating
+{ Prefix Modifier "Stag's" (Tier: 1) }
+41(39-42)% increased Evasion Rating
++46(42-49) to maximum Life
+{ Prefix Modifier "Robust" (Tier: 4) — Life }
++98(80-99) to maximum Life
+{ Suffix Modifier "of the Wind" (Tier: 1) }
++35(34-36) to Dexterity
+{ Suffix Modifier "of the Kiln" (Tier: 5) }
++23(21-25)% to Fire Resistance
+{ Suffix Modifier "of the Ice" (Tier: 2) }
++40(36-40)% to Cold Resistance
