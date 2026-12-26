@@ -1,0 +1,10 @@
+Item Class: Belts
+Rarity: Unique
+Headhunter
+Heavy Belt
+--------
+Item Level: 80
+--------
++56 to maximum Life
++34 to Strength
++39 to Dexterity

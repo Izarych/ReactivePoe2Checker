@@ -1,0 +1,36 @@
+name: Windows CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Check, test and package
+        run: ./build.ps1
+      - name: Verify the release tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vX.Y.Z' }
+          if (!(Test-Path "dist/ReactivePoe2Checker-$env:GITHUB_REF_NAME-win-x64.zip")) { throw 'Bump Cargo.toml and Cargo.lock before tagging' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: dist/ReactivePoe2Checker-v*-win-x64.zip
+          if-no-files-found: error
+          retention-days: 7

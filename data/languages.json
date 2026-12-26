@@ -1,0 +1,192 @@
+[
+  {
+    "language": "en",
+    "rarity": "Rarity",
+    "values": {
+      "Normal": "Normal",
+      "Magic": "Magic",
+      "Rare": "Rare",
+      "Unique": "Unique",
+      "Currency": "Currency",
+      "Gem": "Gem",
+      "Divination Card": "DivinationCard"
+    },
+    "level": "Level",
+    "ilvl": "Item Level",
+    "quality": "Quality",
+    "tier": "Waystone Tier",
+    "corrupted": "Corrupted",
+    "unidentified": "Unidentified"
+  },
+  {
+    "language": "de",
+    "rarity": "Seltenheit",
+    "values": {
+      "Normal": "Normal",
+      "Magisch": "Magic",
+      "Selten": "Rare",
+      "Einzigartig": "Unique",
+      "Währung": "Currency",
+      "Gemme": "Gem",
+      "Weissagungskarte": "DivinationCard"
+    },
+    "level": "Stufe",
+    "ilvl": "Gegenstandsstufe",
+    "quality": "Qualität",
+    "tier": "Wegsteinlevel",
+    "corrupted": "Verderbt",
+    "unidentified": "Nicht identifiziert"
+  },
+  {
+    "language": "es",
+    "rarity": "Rareza",
+    "values": {
+      "Normal": "Normal",
+      "Mágico": "Magic",
+      "Raro": "Rare",
+      "Único": "Unique",
+      "Objetos monetarios": "Currency",
+      "Gema": "Gem",
+      "Carta de adivinación": "DivinationCard"
+    },
+    "level": "Nivel",
+    "ilvl": "Nivel de objeto",
+    "quality": "Calidad",
+    "tier": "Grado de la piedra guía",
+    "corrupted": "Corrupto",
+    "unidentified": "Sin identificar"
+  },
+  {
+    "language": "fr",
+    "rarity": "Rareté",
+    "values": {
+      "Normal": "Normal",
+      "Magique": "Magic",
+      "Rare": "Rare",
+      "Unique": "Unique",
+      "Objet monétaire": "Currency",
+      "Gemme": "Gem",
+      "Carte divinatoire": "DivinationCard"
+    },
+    "level": "Niveau",
+    "ilvl": "Niveau de l'objet",
+    "quality": "Qualité",
+    "tier": "Palier de Pierre de téléportation",
+    "corrupted": "Corrompu",
+    "unidentified": "Non identifié"
+  },
+  {
+    "language": "ja",
+    "rarity": "レアリティ",
+    "values": {
+      "ノーマル": "Normal",
+      "マジック": "Magic",
+      "レア": "Rare",
+      "ユニーク": "Unique",
+      "カレンシー": "Currency",
+      "ジェム": "Gem",
+      "占いカード": "DivinationCard"
+    },
+    "level": "レベル",
+    "ilvl": "アイテムレベル",
+    "quality": "品質",
+    "tier": "ウェイストーンティア",
+    "corrupted": "コラプト状態",
+    "unidentified": "未鑑定"
+  },
+  {
+    "language": "ko",
+    "rarity": "아이템 희귀도",
+    "values": {
+      "일반": "Normal",
+      "마법": "Magic",
+      "희귀": "Rare",
+      "고유": "Unique",
+      "화폐": "Currency",
+      "젬": "Gem",
+      "점술 카드": "DivinationCard"
+    },
+    "level": "레벨",
+    "ilvl": "아이템 레벨",
+    "quality": "퀄리티",
+    "tier": "경로석 등급",
+    "corrupted": "타락",
+    "unidentified": "미확인"
+  },
+  {
+    "language": "pt",
+    "rarity": "Raridade",
+    "values": {
+      "Normal": "Normal",
+      "Mágico": "Magic",
+      "Raro": "Rare",
+      "Único": "Unique",
+      "Moeda": "Currency",
+      "Gema": "Gem",
+      "Carta de Adivinhação": "DivinationCard"
+    },
+    "level": "Nível",
+    "ilvl": "Nível do Item",
+    "quality": "Qualidade",
+    "tier": "Nível da Pedra-guia",
+    "corrupted": "Corrompido",
+    "unidentified": "Sem Identificação"
+  },
+  {
+    "language": "ru",
+    "rarity": "Редкость",
+    "values": {
+      "Обычный": "Normal",
+      "Волшебный": "Magic",
+      "Редкий": "Rare",
+      "Уникальный": "Unique",
+      "Валюта": "Currency",
+      "Камень": "Gem",
+      "Гадальная карта": "DivinationCard"
+    },
+    "level": "Уровень",
+    "ilvl": "Уровень предмета",
+    "quality": "Качество",
+    "tier": "Уровень путевого камня",
+    "corrupted": "Осквернено",
+    "unidentified": "Неопознано"
+  },
+  {
+    "language": "th",
+    "rarity": "ความหายาก",
+    "values": {
+      "ปกติ": "Normal",
+      "เมจิก": "Magic",
+      "แรร์": "Rare",
+      "ยูนิค": "Unique",
+      "เงินตรา": "Currency",
+      "หิน": "Gem",
+      "ไพ่พยากรณ์": "DivinationCard"
+    },
+    "level": "เลเวล",
+    "ilvl": "เลเวลไอเทม",
+    "quality": "ค่าคุณภาพ",
+    "tier": "ระดับศิลานำทาง",
+    "corrupted": "มีมลทิน",
+    "unidentified": "ยังไม่ได้ตรวจสอบ"
+  },
+  {
+    "language": "zh",
+    "rarity": "稀有度",
+    "values": {
+      "中": "Normal",
+      "魔法": "Magic",
+      "稀有": "Rare",
+      "傳奇": "Unique",
+      "通貨": "Currency",
+      "寶石": "Gem",
+      "命運卡": "DivinationCard"
+    },
+    "level": "等級",
+    "ilvl": "物品等級",
+    "quality": "品質",
+    "tier": "換界石階級",
+    "corrupted": "已汙染",
+    "unidentified": "未鑑定"
+  }
+]

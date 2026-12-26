@@ -1,0 +1,978 @@
+use crate::{
+    config::{Binding, Currency, Settings, Theme},
+    item::{Item, Parser, Stat},
+    listings::{Request, Search, State},
+    market::{Estimate, Market},
+    platform::{self, Action, Bindings, Window},
+    scout::{Event, Key, League, Scout},
+    startup,
+    theme::{self, GOLD, MUTED, Palette, TEXT, bold, button, card, currency, hint},
+    trade, tray, update,
+};
+use eframe::egui::{
+    self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, ViewportCommand, vec2,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{collections::HashSet, sync::mpsc};
+
+const RING: &str = include_str!("../examples/ring.txt");
+const BELT: &str = include_str!("../examples/belt.txt");
+
+pub struct Checker {
+    window: Window,
+    actions: mpsc::Receiver<Action>,
+    _tray: tray_icon::TrayIcon,
+    logo: egui::TextureHandle,
+    bindings: Bindings,
+    settings: Settings,
+    draft: Settings,
+    parser: Parser,
+    fonts: HashSet<&'static str>,
+    scout: Scout,
+    market: Market,
+    leagues: Vec<League>,
+    league_error: Option<String>,
+    item: Option<Item>,
+    estimate: Option<Estimate>,
+    quote: Option<Result<f64, String>>,
+    search: Search,
+    currency: Currency,
+    exact_base: bool,
+    error: Option<String>,
+    start_hidden: bool,
+    choosing_league: bool,
+    quitting: bool,
+    was_focused: bool,
+    checking: bool,
+    installing: bool,
+    release: Option<update::Release>,
+    update_message: Option<String>,
+}
+
+fn add_font(ctx: &egui::Context, language: &str) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    let file = match language {
+        "ja" => "msgothic.ttc",
+        "zh" => "simsun.ttc",
+        "ko" => "malgun.ttf",
+        "th" => "LeelawUI.ttf",
+        _ => return,
+    };
+    if let Ok(bytes) = std::fs::read(format!(r"C:\Windows\Fonts\{file}")) {
+        let families = [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Name("semibold".into()),
+        ]
+        .into_iter()
+        .map(|family| InsertFontFamily {
+            family,
+            priority: FontPriority::Lowest,
+        })
+        .collect();
+        ctx.add_font(FontInsert::new(
+            file,
+            egui::FontData::from_owned(bytes),
+            families,
+        ));
+    }
+}
+
+impl Checker {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial: Result<Option<Settings>, String>,
+        demo: bool,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let RawWindowHandle::Win32(hwnd) = cc.window_handle()?.as_raw() else {
+            return Err("Требуется Windows".into());
+        };
+        let ctx = &cc.egui_ctx;
+        theme::fonts(ctx);
+        let logo = ctx.load_texture(
+            "mark",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [128, 128],
+                include_bytes!("../assets/portrait.rgba"),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        let (tx, actions) = mpsc::channel();
+        let window = Window {
+            handle: hwnd.hwnd.get(),
+            tx,
+            ctx: ctx.clone(),
+        };
+        let tray = tray::create(window.clone())?;
+        let configured = matches!(&initial, Ok(Some(s)) if s.has_league());
+        let choosing_league = !demo && !configured;
+        let mut error = initial
+            .as_ref()
+            .err()
+            .map(|e| format!("Проверьте settings.json: {e}"));
+        let settings = initial.ok().flatten().unwrap_or_default();
+        if configured
+            && !demo
+            && settings.autostart
+            && let Err(e) = startup::apply(true)
+        {
+            error = Some(format!("Не удалось настроить автозапуск: {e}"));
+        }
+        let start_hidden = !demo && configured && error.is_none();
+        settings.theme.apply(ctx);
+        let bindings: Bindings = Default::default();
+        if !choosing_league {
+            *bindings.lock().unwrap() = settings.shortcuts()?;
+        }
+        platform::listen(window.clone(), bindings.clone());
+        let mut app = Self {
+            window,
+            actions,
+            _tray: tray,
+            logo,
+            bindings,
+            draft: settings.clone(),
+            currency: settings.currency,
+            settings,
+            parser: Parser::default(),
+            fonts: HashSet::new(),
+            search: Search::new(ctx.clone()),
+            scout: Scout::new(ctx.clone()),
+            market: Market::new(),
+            leagues: vec![],
+            league_error: None,
+            item: None,
+            quote: None,
+            estimate: None,
+            exact_base: true,
+            error,
+            start_hidden,
+            choosing_league,
+            quitting: false,
+            was_focused: false,
+            checking: !demo,
+            installing: false,
+            release: None,
+            update_message: None,
+        };
+        if !demo {
+            update::check(app.window.clone());
+        }
+        if !start_hidden {
+            app.scout.fetch(None);
+        }
+        if demo {
+            app.inspect(RING);
+        }
+        Ok(app)
+    }
+
+    fn automatic(&self) -> &str {
+        self.leagues
+            .first()
+            .map(|l| l.value.as_str())
+            .or_else(|| self.market.league())
+            .unwrap_or("Standard")
+    }
+
+    fn league(&self) -> &str {
+        if self.draft.league.is_empty() {
+            self.automatic()
+        } else {
+            &self.draft.league
+        }
+    }
+
+    fn inspect(&mut self, text: &str) {
+        if self.choosing_league {
+            return;
+        }
+        self.error = None;
+        self.item = None;
+        self.search.reset();
+        match self.parser.parse(text) {
+            Ok(item) => {
+                if self.fonts.insert(item.language) {
+                    add_font(&self.window.ctx, item.language);
+                }
+                self.item = Some(item);
+                self.exact_base = true;
+                self.currency = self.draft.currency;
+                self.quote = None;
+                self.refresh();
+            }
+            Err(error) => self.error = Some(error.into()),
+        }
+    }
+
+    fn refresh(&mut self) {
+        let league = self.league().to_string();
+        if let Some(item) = &self.item {
+            if let Some(id) = item.scout {
+                if !self.leagues.is_empty() {
+                    self.scout.fetch(Some(Key(league, id)));
+                }
+            } else {
+                self.estimate = self.market.estimate(&league, item).ok();
+            }
+        }
+    }
+
+    fn events(&mut self) {
+        while let Ok(action) = self.actions.try_recv() {
+            match action {
+                Action::Checked(result) => {
+                    self.checking = false;
+                    match result {
+                        Ok(Some(release)) => {
+                            self.update_message = None;
+                            self.release = Some(release);
+                        }
+                        Ok(None) => {
+                            self.update_message = Some("Установлена последняя версия".into())
+                        }
+                        Err(e) => self.update_message = Some(e),
+                    }
+                    continue;
+                }
+                Action::Downloaded(result) => {
+                    self.installing = false;
+                    match result.and_then(|ready| ready.install().map_err(|e| e.to_string())) {
+                        Ok(()) => {
+                            self.quitting = true;
+                            self.window.ctx.send_viewport_cmd(ViewportCommand::Close);
+                            return;
+                        }
+                        Err(e) => self.error = Some(format!("Не удалось обновить приложение: {e}")),
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            if self.installing && !matches!(action, Action::Quit) {
+                continue;
+            }
+            self.start_hidden = false;
+            self.was_focused = false;
+            self.draft = self.settings.clone();
+            self.draft.theme.apply(&self.window.ctx);
+            if self.leagues.is_empty() && !matches!(action, Action::Quit) {
+                self.league_error = None;
+                self.scout.fetch(None);
+            }
+            self.window.position(matches!(action, Action::Text(_)));
+            match action {
+                Action::Settings => {
+                    self.item = None;
+                    self.error = None;
+                }
+                Action::Text(text) => self.inspect(&text),
+                Action::Error(e) => {
+                    self.error = Some(e);
+                    self.item = None;
+                }
+                Action::Quit => {
+                    self.quitting = true;
+                    self.window.ctx.send_viewport_cmd(ViewportCommand::Close);
+                    return;
+                }
+                Action::Checked(_) | Action::Downloaded(_) => unreachable!(),
+            }
+        }
+        while let Ok(event) = self.scout.events.try_recv() {
+            match event {
+                Event::Leagues(Ok(leagues)) => {
+                    let old = self.league().to_owned();
+                    self.leagues = leagues;
+                    self.league_error = None;
+                    if self.league() != old {
+                        self.search.reset();
+                    }
+                    self.refresh();
+                }
+                Event::Leagues(Err(e)) => self.league_error = Some(e),
+                Event::Quote(key, result) => {
+                    if self.league() == key.0
+                        && self.item.as_ref().and_then(|i| i.scout) == Some(key.1)
+                    {
+                        self.quote = Some(result);
+                    }
+                }
+            }
+        }
+        self.search.update();
+    }
+
+    fn persist(&mut self) -> bool {
+        if !self.draft.has_league() {
+            self.choosing_league = true;
+            return false;
+        }
+        let shortcuts = match self.draft.shortcuts() {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.error = Some(error);
+                return false;
+            }
+        };
+        if let Err(e) = startup::apply(self.draft.autostart) {
+            self.error = Some(format!("Не удалось настроить автозапуск: {e}"));
+            return false;
+        }
+        if let Err(e) = self.draft.save() {
+            let _ = startup::apply(self.settings.has_league() && self.settings.autostart);
+            self.error = Some(format!("Не удалось сохранить settings.json: {e}"));
+            return false;
+        }
+        *self.bindings.lock().unwrap() = shortcuts;
+        self.settings = self.draft.clone();
+        self.error = None;
+        true
+    }
+
+    fn save(&mut self) {
+        if !self.persist() {
+            return;
+        }
+        if self.choosing_league {
+            self.choosing_league = false;
+        } else {
+            self.window.hide();
+        }
+    }
+
+    fn league_choices(&self) -> Vec<String> {
+        if !self.leagues.is_empty() {
+            return self.leagues.iter().map(|l| l.value.clone()).collect();
+        }
+        let mut fallback = vec![];
+        if let Some(name) = self.market.league() {
+            fallback.push(name.into());
+            fallback.push(format!("HC {name}"));
+        }
+        fallback.extend(["Standard".into(), "Hardcore".into()]);
+        fallback
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, p: Palette) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(18.);
+            ui.image((self.logo.id(), vec2(116., 116.)));
+            ui.add_space(6.);
+            ui.label(bold("В какой лиге искать?", 24., TEXT));
+            ui.label(hint("Лигу можно изменить в настройках"));
+            ui.add_space(15.);
+            let width = (ui.available_width() - 32.).min(374.);
+            if self.leagues.is_empty() && self.league_error.is_none() {
+                ui.spinner();
+            } else {
+                for league in self.league_choices() {
+                    let selected = self.draft.league == league;
+                    let fill = if selected { p.active } else { p.card };
+                    let color = if selected { p.accent } else { TEXT };
+                    let border = if selected { p.accent } else { p.edge };
+                    let option = egui::Button::new(bold(&league, 15., color))
+                        .fill(fill)
+                        .stroke(Stroke::new(1_f32, border))
+                        .corner_radius(8);
+                    if ui.add_sized([width, 44.], option).clicked() {
+                        self.draft.league = league;
+                    }
+                }
+                if self.league_error.is_some() && ui.small_button("Обновить список").clicked()
+                {
+                    self.league_error = None;
+                    self.scout.fetch(None);
+                }
+                ui.add_space(14.);
+                ui.checkbox(&mut self.draft.autostart, "Запускать вместе с Windows");
+                ui.add_space(6.);
+                if ui
+                    .add_enabled_ui(self.draft.has_league(), |ui| {
+                        button(ui, p, "Продолжить", width)
+                    })
+                    .inner
+                {
+                    self.save();
+                }
+            }
+            if let Some(e) = &self.error {
+                ui.colored_label(GOLD, e);
+            }
+        });
+    }
+
+    fn title(&mut self, ui: &mut Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.image((self.logo.id(), vec2(34.,34.)));
+            let title = ui.add(egui::Label::new(bold("Reactive",19.,TEXT)).sense(Sense::drag()));
+            if title.drag_started() { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
+            ui.label(bold("POE 2",11.,p.accent));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("×").size(20.)).frame(false)).on_hover_text("Скрыть · Esc").clicked() { self.window.hide(); }
+                if self.item.is_some() {
+                    let label = if self.release.is_some() { "Настройки · Обновление" } else { "Настройки" };
+                    if ui.button(label).clicked() { self.item = None; }
+                } else {
+                    ui.label(hint(format!("v{}", update::VERSION))).on_hover_text("This product isn't affiliated with or endorsed by Grinding Gear Games in any way.");
+                }
+            });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui, p: Palette) {
+        if let Some(error) = &self.error {
+            ui.colored_label(GOLD, error);
+        }
+        if let Some(release) = self.release.clone() {
+            card(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(bold(
+                        format!("Доступна версия {}", release.version),
+                        16.,
+                        p.accent,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, p, "Обновить", 112.) && self.persist() {
+                            self.installing = true;
+                            update::download(self.window.clone(), release.clone());
+                        }
+                    });
+                });
+                ui.collapsing("Что нового", |ui| {
+                    for line in release.notes.lines() {
+                        let text = line
+                            .trim_start_matches('#')
+                            .trim()
+                            .replace("**", "")
+                            .replace('`', "");
+                        if !text.is_empty() {
+                            ui.label(text);
+                        }
+                    }
+                });
+            });
+        }
+        ui.label(bold("Оформление", 16., TEXT));
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 16.) / 3.;
+            for (theme, name) in [
+                (Theme::Obsidian, "Обсидиан"),
+                (Theme::Jade, "Нефрит"),
+                (Theme::Amethyst, "Аметист"),
+            ] {
+                let colors = theme.palette();
+                let stroke = if self.draft.theme == theme {
+                    colors.accent
+                } else {
+                    colors.edge
+                };
+                let choice = egui::Button::new(bold(name, 14., colors.accent))
+                    .fill(colors.active)
+                    .stroke(Stroke::new(1_f32, stroke))
+                    .corner_radius(8);
+                if ui.add_sized([width, 41.], choice).clicked() {
+                    self.draft.theme = theme;
+                    theme.apply(ui.ctx());
+                }
+            }
+        });
+        ui.add_space(2.);
+        ui.label(bold("Поиск по умолчанию", 16., TEXT));
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
+            ui.horizontal(|ui| {
+                ui.add_sized([88., 30.], egui::Label::new("Лига"));
+                let choices = self.league_choices();
+                egui::ComboBox::from_id_salt("league")
+                    .width(ui.available_width())
+                    .selected_text(self.league())
+                    .show_ui(ui, |ui| {
+                        for name in choices {
+                            ui.selectable_value(&mut self.draft.league, name.clone(), name);
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([88., 30.], egui::Label::new("Валюта"));
+                currency(ui, &mut self.draft.currency, ui.available_width());
+            });
+        });
+        ui.add_space(2.);
+        ui.label(bold("Горячие клавиши", 16., TEXT));
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.;
+            ui.horizontal(|ui| {
+                key_field(ui, &mut self.draft.check);
+                ui.label(bold("Проверить цену",14.,p.accent))
+                    .on_hover_text("В игре копирует предмет под курсором и один раз читает текст из буфера обмена.");
+            });
+            let mut remove = None;
+            for (i, binding) in self.draft.commands.iter_mut().enumerate() {
+                ui.push_id(i, |ui| ui.horizontal(|ui| {
+                    key_field(ui, &mut binding.keys);
+                    ui.add(egui::TextEdit::singleline(&mut binding.command).margin(6).desired_width(ui.available_width() - 52.));
+                    if ui.add(egui::Button::new("×").frame(false)).on_hover_text("Удалить").clicked() { remove = Some(i); }
+                }));
+            }
+            if let Some(index) = remove { self.draft.commands.remove(index); }
+            if ui.add(egui::Button::new(bold("+  Команда",14.,p.accent)).frame(false)).clicked() {
+                self.draft.commands.push(Binding { keys: String::new(), command: "/".into() });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.draft.autostart, "Запускать вместе с Windows");
+            if self.release.is_none() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.checking {
+                        ui.spinner();
+                    } else if ui.button("Проверить обновления").clicked() {
+                        self.checking = true;
+                        self.update_message = None;
+                        update::check(self.window.clone());
+                    }
+                });
+            }
+        });
+        if let Some(message) = &self.update_message {
+            ui.label(hint(message));
+        }
+        ui.horizontal(|ui| {
+            ui.label(hint("Без игры · Ctrl+V"))
+                .on_hover_text("Вставить описание предмета");
+            if ui.button("Кольцо").clicked() {
+                self.inspect(RING);
+            }
+            if ui.button("Headhunter").clicked() {
+                self.inspect(BELT);
+            }
+        });
+    }
+
+    fn preview(&self, ui: &mut Ui, item: &Item, p: Palette) {
+        let league = self.league();
+        let div = self
+            .leagues
+            .iter()
+            .find(|l| l.value == league && l.base_currency_api_id == "exalted")
+            .and_then(|l| l.divine_price);
+        let (price, tip) = if let State::Done(rows) = &self.search.state
+            && let Some(median) = rows.median_exalted(div)
+        {
+            (
+                median,
+                format!("Медиана первых {} предложений", rows.prices.len()),
+            )
+        } else if item.scout.is_some() {
+            match &self.quote {
+                Some(Ok(value)) => (*value, "Цена за единицу, без поправки на роллы".into()),
+                None if self.league_error.is_none() => {
+                    ui.spinner();
+                    return;
+                }
+                _ => {
+                    ui.label(hint("Нет оценки"));
+                    return;
+                }
+            }
+        } else if let Some(q) = &self.estimate {
+            (
+                q.median,
+                format!(
+                    "Медиана по категории · {} похожих · {}\nТочная база и осквернение применяются в поиске.",
+                    q.prices.len(),
+                    q.date
+                ),
+            )
+        } else {
+            ui.label(hint("Нет оценки"));
+            return;
+        };
+        let text = if let Some(rate) = div.filter(|d| *d > 0. && price >= *d) {
+            format!("≈ {:.2} div", price / rate)
+        } else {
+            format!("≈ {price:.2} ex")
+        };
+        ui.label(bold(text, 20., p.accent))
+            .on_hover_text(format!("{price:.2} ex\n{tip}"));
+    }
+
+    fn item_ui(&mut self, ui: &mut Ui, p: Palette) {
+        let item = self.item.as_ref().unwrap();
+        let name_color = match item.rarity.as_str() {
+            "Unique" => Color32::from_rgb(242, 154, 87),
+            "Rare" => GOLD,
+            "Magic" => Color32::from_rgb(151, 165, 255),
+            _ => TEXT,
+        };
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 155.;
+                ui.allocate_ui_with_layout(
+                    vec2(width, 28.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.add(egui::Label::new(bold(&item.title, 20., name_color)).truncate())
+                            .on_hover_text(&item.original);
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.preview(ui, item, p)
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(hint(&item.base));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(hint(self.league()));
+                });
+            });
+        });
+        let item = self.item.as_mut().unwrap();
+        let mut stats_changed = false;
+        let mut relax = false;
+        ui.horizontal(|ui| {
+            ui.label(bold("Свойства", 15., TEXT));
+            if ui
+                .small_button("Авто")
+                .on_hover_text("Восстановить важные свойства и исходные значения")
+                .clicked()
+            {
+                item.select_best();
+                stats_changed = true;
+            }
+            if ui.small_button("Снять все").clicked() {
+                item.stats.iter_mut().for_each(|s| s.selected = false);
+                stats_changed = true;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(hint("Минимум"));
+                if !item.unmatched.is_empty() {
+                    ui.label(hint(format!("Вне фильтров: {}", item.unmatched.len())))
+                        .on_hover_text(item.unmatched.join("\n"));
+                }
+            });
+        });
+        let max_height = (ui.available_height() - 260.).max(76.);
+        egui::ScrollArea::vertical()
+            .id_salt(("stats", &item.title))
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.spacing_mut().interact_size.y = 20.;
+                ui.spacing_mut().button_padding.y = 2.;
+                for (i, stat) in item.stats.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        stats_changed |= stat_row(ui, stat, p);
+                    });
+                }
+                if item.stats.is_empty() {
+                    ui.label(hint("Поиск по названию"));
+                }
+            });
+        let mut filters_changed = false;
+        ui.horizontal(|ui| {
+            if item.category.is_some() {
+                let base_text = if self.exact_base {
+                    "Точная база"
+                } else {
+                    "Весь класс"
+                };
+                if ui
+                    .button(base_text)
+                    .on_hover_text("Переключить поиск между базой и классом предмета")
+                    .clicked()
+                {
+                    self.exact_base = !self.exact_base;
+                    filters_changed = true;
+                }
+            }
+            filters_changed |= currency(ui, &mut self.currency, ui.available_width());
+        });
+        let mut run = false;
+        let mut open = false;
+        let mut copy = false;
+        ui.horizontal(|ui| {
+            let width = ui.available_width();
+            let loading = matches!(self.search.state, State::Loading);
+            let can_relax = item.stats.iter().any(|s| s.selected && s.min.is_some());
+            ui.add_enabled_ui(!loading && can_relax, |ui| {
+                relax = ui
+                    .add_sized([70., 35.], egui::Button::new(bold("−10%", 14., p.accent)))
+                    .on_hover_text("Снизить минимумы выбранных свойств на 10% и сразу искать")
+                    .clicked();
+            });
+            ui.add_enabled_ui(!loading, |ui| {
+                run = button(ui, p, "Поиск", width - 256.);
+            });
+            open = ui
+                .add_sized([110., 35.], egui::Button::new("PoE Trade ↗"))
+                .on_hover_text("Открыть поиск в браузере")
+                .clicked();
+            copy = ui
+                .add_sized([52., 35.], egui::Button::new("URL"))
+                .on_hover_text("Копировать ссылку с фильтрами")
+                .clicked();
+        });
+        if relax {
+            item.relax_selected();
+            stats_changed = true;
+            run = true;
+        }
+        if stats_changed || filters_changed {
+            self.search.reset();
+            if stats_changed && item.scout.is_none() {
+                self.refresh();
+            }
+            ui.ctx().request_repaint();
+        }
+        if run || open || copy {
+            let filters = trade::query(self.item.as_ref().unwrap(), self.exact_base, self.currency);
+            let league = self.league().to_owned();
+            if open || copy {
+                let url = match &self.search.state {
+                    State::Done(rows) => trade::result_link(&league, &rows.id),
+                    _ => trade::link(&league, &filters),
+                };
+                if open {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                } else {
+                    ui.ctx().copy_text(url);
+                }
+            }
+            if run {
+                self.search.start(Request { league, filters });
+            }
+        }
+        ui.separator();
+        listings_ui(ui, p, &self.search.state);
+    }
+}
+
+fn key_field(ui: &mut Ui, key: &mut String) {
+    ui.add(
+        egui::TextEdit::singleline(key)
+            .margin(6)
+            .desired_width(104.)
+            .horizontal_align(Align::Center),
+    );
+}
+
+fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
+    let mut changed = false;
+    let fill = if stat.selected { p.active } else { p.card };
+    let color = if stat.selected { TEXT } else { MUTED };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(3)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 74.;
+                let (rect, response) = ui.allocate_exact_size(vec2(width, 23.), Sense::click());
+                if stat.selected {
+                    let bar = egui::Rect::from_center_size(
+                        rect.left_center() + vec2(1., 0.),
+                        vec2(3., 19.),
+                    );
+                    ui.painter().rect_filled(bar, 2., p.accent);
+                }
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 4., Color32::from_white_alpha(10));
+                }
+                let job = egui::text::LayoutJob {
+                    wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 12.),
+                    ..egui::text::LayoutJob::simple_singleline(
+                        stat.label.clone(),
+                        egui::FontId::proportional(14.),
+                        color,
+                    )
+                };
+                let line = ui.painter().layout_job(job);
+                ui.painter().galley(
+                    rect.left_center() + vec2(10., -line.size().y / 2.),
+                    line,
+                    color,
+                );
+                if response
+                    .on_hover_text(&stat.label)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    stat.selected = !stat.selected;
+                    changed = true;
+                }
+                if let Some(min) = &mut stat.min {
+                    ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
+                    ui.visuals_mut().override_text_color =
+                        Some(if stat.selected { p.accent } else { MUTED });
+                    let field = egui::DragValue::new(min)
+                        .range(-1e8..=1e8)
+                        .speed(1.)
+                        .max_decimals(2);
+                    if ui.add_sized([65., 23.], field).changed() {
+                        stat.selected = true;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+fn listings_ui(ui: &mut Ui, p: Palette, state: &State) {
+    match state {
+        State::Idle => {}
+        State::Loading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(hint("Поиск предложений…"));
+            });
+        }
+        State::Error(e) => {
+            ui.colored_label(GOLD, e);
+        }
+        State::Done(rows) => {
+            ui.horizontal(|ui| {
+                ui.label(bold("Предложения", 15., TEXT));
+                ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(hint("Время · UTC"));
+                });
+            });
+            if rows.prices.is_empty() {
+                ui.label(hint("Нет предложений с ценой"));
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("listings")
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.spacing_mut().interact_size.y = 19.;
+                    for (i, price) in rows.prices.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(if i % 2 == 0 { p.card } else { p.bg })
+                            .inner_margin(3)
+                            .corner_radius(4)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let name = Currency::ALL
+                                        .iter()
+                                        .find(|c| c.trade().0 == price.currency)
+                                        .map(|c| c.trade().1)
+                                        .unwrap_or(&price.currency);
+                                    ui.label(bold(price.amount.to_string(), 15., p.accent));
+                                    ui.label(name);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let stamp = price
+                                            .time
+                                            .get(5..16)
+                                            .unwrap_or(&price.time)
+                                            .replace('T', "  ");
+                                        ui.label(hint(stamp));
+                                    });
+                                });
+                            });
+                    }
+                });
+        }
+    }
+}
+
+impl eframe::App for Checker {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.events();
+        if self.quitting {
+            return;
+        }
+        if self.start_hidden {
+            if ctx.cumulative_frame_nr() == 0 {
+                ctx.request_repaint();
+                return;
+            }
+            self.start_hidden = false;
+            self.window.hide();
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        let close = ctx.input(|i| i.viewport().close_requested());
+        if close {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        if close
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || (self.was_focused && !focused && self.item.is_some())
+        {
+            self.window.hide();
+            self.was_focused = false;
+            return;
+        }
+        self.was_focused = focused;
+        if !self.installing
+            && !ctx.wants_keyboard_input()
+            && let Some(text) = ctx.input(|i| {
+                i.events.iter().find_map(|e| {
+                    if let egui::Event::Paste(text) = e {
+                        Some(text.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+        {
+            self.inspect(&text);
+        }
+        let p = self.draft.theme.palette();
+        egui::TopBottomPanel::top("title")
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(12))
+            .show(ctx, |ui| self.title(ui, p));
+        if self.item.is_none() && !self.choosing_league && !self.installing {
+            egui::TopBottomPanel::bottom("footer")
+                .frame(egui::Frame::new().fill(p.bg).inner_margin(16))
+                .show(ctx, |ui| {
+                    if button(ui, p, "Сохранить и свернуть", ui.available_width())
+                    {
+                        self.save();
+                    }
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
+                left: 16,
+                right: 16,
+                top: 4,
+                bottom: 12,
+            }))
+            .show(ctx, |ui| {
+                if self.installing {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(95.);
+                        ui.image((self.logo.id(), vec2(116., 116.)));
+                        ui.add_space(16.);
+                        ui.spinner();
+                        ui.label(bold("Загружаем обновление…", 19., TEXT));
+                        ui.label(hint("После проверки приложение перезапустится"));
+                    });
+                } else if self.choosing_league {
+                    egui::ScrollArea::vertical()
+                        .id_salt("welcome")
+                        .auto_shrink(false)
+                        .show(ui, |ui| self.welcome(ui, p));
+                } else if self.item.is_some() {
+                    self.item_ui(ui, p);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings")
+                        .auto_shrink(false)
+                        .show(ui, |ui| self.settings_ui(ui, p));
+                }
+            });
+    }
+}

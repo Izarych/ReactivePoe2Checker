@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256">
+ <defs>
+  <linearGradient id="fur" x1="0" y1="0" x2=".28" y2="1">
+   <stop stop-color="#ffe4a0"/><stop offset=".26" stop-color="#ffb740"/><stop offset=".75" stop-color="#e87422"/><stop offset="1" stop-color="#913115"/>
+  </linearGradient>
+  <linearGradient id="ear" x1=".2" y1="0" x2=".6" y2="1">
+   <stop stop-color="#75341e"/><stop offset=".44" stop-color="#e76d56"/><stop offset="1" stop-color="#ffbf9b"/>
+  </linearGradient>
+  <linearGradient id="cream" x2=".2" y2="1">
+   <stop stop-color="#fff"/><stop offset=".65" stop-color="#fff6dc"/><stop offset="1" stop-color="#eaba86"/>
+  </linearGradient>
+  <radialGradient id="eye" cx=".5" cy=".2" r=".8">
+   <stop stop-color="#53311d"/><stop offset=".63" stop-color="#19141b"/><stop offset="1" stop-color="#9f4d18"/>
+  </radialGradient>
+  <linearGradient id="gold" x1=".15" y1="0" x2=".74" y2="1">
+   <stop stop-color="#fffbc5"/><stop offset=".22" stop-color="#ffc246"/><stop offset=".45" stop-color="#ad581e"/>
+   <stop offset=".66" stop-color="#ffe998"/><stop offset=".79" stop-color="#fdba49"/><stop offset="1" stop-color="#8f441c"/>
+  </linearGradient>
+  <radialGradient id="lens">
+   <stop stop-color="#138694"/><stop offset=".74" stop-color="#124151"/><stop offset="1" stop-color="#071620"/>
+  </radialGradient>
+  <linearGradient id="pink" x1=".1" y1="0" x2=".8" y2="1">
+   <stop stop-color="#ffe2f2"/><stop offset=".35" stop-color="#ff94c7"/><stop offset=".74" stop-color="#ff69ac"/><stop offset="1" stop-color="#c03175"/>
+  </linearGradient>
+  <g id="puppy-eye">
+   <ellipse rx="15" ry="19" fill="url(#eye)" stroke="#34191a" stroke-width="4"/>
+   <ellipse cx="-5" cy="-7" rx="5" ry="6" fill="white"/>
+   <circle cx="6" cy="3" r="2.7" fill="#fff3cd"/>
+  </g>
+ </defs>
+ <g stroke="#281822" stroke-linejoin="round" stroke-linecap="round">
+  <!-- Shoulders and ruff -->
+  <path d="M75 143Q26 159 32 205Q29 233 83 234L180 220Q175 169 143 154Z" fill="url(#fur)" stroke-width="7"/>
+  <path d="M58 157Q38 199 79 218L78 205L118 231L154 170Z" stroke="none" fill="url(#cream)"/>
+  <!-- Large, upright Pembroke ears -->
+  <path d="M27 91C8 74 1 11 14 9C31 4 61 24 74 48Q94 39 113 43C126 20 154 1 168 5C181 9 181 62 165 83C177 95 183 122 179 143C173 169 140 183 98 184C48 187 13 170 8 142L4 145L12 122L6 124Z" fill="url(#fur)" stroke-width="7"/>
+  <path d="M25 72Q13 49 19 23Q44 28 59 54L41 58L43 50Z M127 48Q144 23 162 19Q170 37 159 65L148 52L147 60Z" fill="url(#ear)" stroke="#b65a25" stroke-width="4"/>
+  <path d="M28 75Q26 53 33 49L36 60L45 56L47 65ZM141 61L143 46L150 51L154 44L160 65Z" stroke="none" fill="#ffdfa1"/>
+  <path d="M74 47Q79 37 93 35L90 41Q99 36 109 40L103 45" fill="#ffb840" stroke-width="5"/>
+  <!-- White blaze and cheeks -->
+  <path d="M11 128L26 135L20 123Q32 132 48 129C76 127 85 109 86 83L91 56C105 69 98 111 128 120L161 117L146 168Q82 193 40 170Q14 160 11 128Z" fill="url(#cream)" stroke="none"/>
+  <path d="M37 81Q49 66 64 77M114 72Q128 60 139 71" fill="none" stroke="#fff1cd" stroke-width="9"/>
+  <!-- A pink bucket hat with the ears poking up on either side -->
+  <g transform="rotate(-6 93 42)">
+   <path d="M45 47L56 16Q57 9 68 8Q95 4 119 9Q128 11 130 19L139 48Z" fill="url(#pink)" stroke-width="6"/>
+   <path d="M60 19Q90 12 124 18" fill="none" stroke="#ffdaed" stroke-width="4"/>
+   <path d="M53 36Q89 27 134 36L138 48L47 50Z" fill="#db448c" stroke="none"/>
+   <path d="M49 42Q90 33 136 41L153 56Q159 63 148 66Q92 58 38 68Q24 68 32 59Z" fill="url(#pink)" stroke-width="6"/>
+   <path d="M40 58Q90 48 144 57" fill="none" stroke="#ffcae5" stroke-dasharray="4 5" stroke-width="2.5"/>
+   <path d="M67 18L62 30" stroke="#fff1f7" stroke-width="4"/>
+   <g transform="translate(113 33)" fill="#fff9ee" stroke="none">
+    <ellipse rx="4" ry="11"/><ellipse rx="4" ry="11" transform="rotate(60)"/><ellipse rx="4" ry="11" transform="rotate(-60)"/>
+    <circle r="4" fill="#ffb624"/>
+   </g>
+  </g>
+  <use xlink:href="#puppy-eye" transform="translate(55 107) rotate(-8)"/>
+  <use xlink:href="#puppy-eye" transform="translate(130 97) rotate(-7) scale(.93)"/>
+  <path d="M36 135L32 141M45 134L41 141" fill="none" stroke="#e58e6b" stroke-width="4"/>
+  <!-- Smile and nose -->
+  <path d="M74 144Q99 131 118 140Q114 171 96 171Q81 169 74 144Z" fill="#4a1724" stroke-width="4"/>
+  <path d="M85 157Q96 146 109 154C115 182 83 187 85 157Z" fill="#ff7782" stroke="#61202b" stroke-width="3"/>
+  <path d="M98 154L98 162" fill="none" stroke="#d64d60" stroke-width="3"/>
+  <path d="M63 139Q75 156 95 137Q109 148 122 135" fill="url(#cream)" stroke-width="5"/>
+  <path d="M77 122C77 111 105 109 111 117C115 125 103 138 95 138C88 138 78 130 77 122Z" fill="#211923" stroke-width="3"/>
+  <path d="M84 120Q91 115 99 118" fill="none" stroke="#82747b" stroke-width="4"/>
+  <!-- Brass loupe -->
+  <path d="M138 173L158 200L78 249Q64 253 57 241Q51 231 63 223Z" fill="url(#gold)" stroke-width="6"/>
+  <path d="M135 183L143 195L79 238L71 225Z" fill="#603229" stroke-width="3"/>
+  <circle cx="184" cy="152" r="67" fill="url(#gold)" stroke-width="7"/>
+  <circle cx="184" cy="152" r="55" fill="url(#lens)" stroke="#723812" stroke-width="4"/>
+  <circle cx="184" cy="152" r="52" stroke="#ffdf91" stroke-width="2" fill="none"/>
+  <image xlink:href="divine.png" x="133" y="101" width="102" height="102"/>
+  <path d="M143 131Q150 113 171 108" fill="none" stroke="#dbfffc" opacity=".8" stroke-width="6"/>
+  <path d="M227 72L233 91L251 97L233 102L227 122L221 102L203 97L221 91Z" fill="#fff9cd" stroke="#b56e28" stroke-width="2"/>
+  <!-- Paw wrapped around the handle -->
+  <path d="M58 210C54 189 69 181 81 186Q100 177 107 193Q124 199 116 214Q111 228 99 229Q90 245 75 235Q61 234 58 210Z" fill="url(#cream)" stroke-width="6"/>
+  <path d="M81 187Q74 195 80 202M107 193Q96 193 95 205" fill="none" stroke="#9e5536" stroke-width="4"/>
+ </g>
+</svg>

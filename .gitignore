@@ -1,0 +1,10 @@
+/target/
+/.tools/
+/dist/
+/settings.json
+/settings.json.tmp
+/.reactive-*
+/market/
+__pycache__/
+/.idea/
+/.vscode/
