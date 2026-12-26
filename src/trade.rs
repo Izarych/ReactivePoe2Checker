@@ -27,6 +27,8 @@ pub struct Filters {
     pub rarity: Option<&'static str>,
     pub listed: usize,
     pub any_corruption: bool,
+    pub regular_search: bool,
+    pub min_stock: u32,
 }
 
 impl Filters {
@@ -59,7 +61,35 @@ impl Filters {
     }
 }
 
+// A bulk order must name its payment currencies and cannot trade a currency
+// for itself. Leave the saved preference for ordinary item searches untouched.
+pub fn payment(want: &str, currency: Currency) -> Currency {
+    match (want, currency) {
+        ("exalted", Currency::Equivalent | Currency::ExaltedDivine | Currency::Exalted) => {
+            Currency::Divine
+        }
+        ("divine", Currency::Equivalent | Currency::ExaltedDivine | Currency::Divine) => {
+            Currency::Exalted
+        }
+        (_, Currency::Equivalent) => Currency::ExaltedDivine,
+        _ if currency.trade().0 == want => Currency::Exalted,
+        _ => currency,
+    }
+}
+
 pub fn query(item: &Item, filters: &Filters, currency: Currency, mode: TradeMode) -> Value {
+    if !filters.regular_search
+        && let Some(want) = item.exchange_id()
+    {
+        let have = match payment(want, currency) {
+            Currency::ExaltedDivine => json!(["exalted", "divine"]),
+            single => json!([single.trade().0]),
+        };
+        return json!({
+            "status":{"option":"online"}, "want":[want], "have":have,
+            "minimum":filters.min_stock.max(1)
+        });
+    }
     let mut fields = json!({});
     let mut stats = Vec::new();
     for stat in item.selected_modifiers().into_iter().chain(
@@ -129,12 +159,22 @@ pub fn link(league: &str, query: &Value) -> String {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(query.to_string().as_bytes()).unwrap();
     let search = URL_SAFE_NO_PAD.encode(encoder.finish().unwrap());
-    result_link(league, &search)
+    result_link(league, &search, query)
 }
 
-pub fn result_link(league: &str, search: &str) -> String {
-    let mut url = Url::parse("https://pathofexile2.com/trade/search/poe2").unwrap();
-    url.path_segments_mut().unwrap().extend([league, search]);
+pub fn endpoint(query: &Value) -> &'static str {
+    if query["want"].is_array() {
+        "exchange"
+    } else {
+        "search"
+    }
+}
+
+pub fn result_link(league: &str, search: &str, query: &Value) -> String {
+    let mut url = Url::parse("https://pathofexile2.com/trade").unwrap();
+    url.path_segments_mut()
+        .unwrap()
+        .extend([endpoint(query), "poe2", league, search]);
     url.into()
 }
 
@@ -229,7 +269,7 @@ mod tests {
         assert_eq!(rows[0]["id"], "explicit.stat_3299347043");
         assert_eq!(rows[1]["id"], "explicit.stat_3032590688");
         assert_eq!(rows[2]["id"], "explicit.stat_681332047");
-        item.stats[0].fractured_only = true;
+        item.stats[0].exact_source = true;
         item.stats[0].min = Some(88.);
         item.stats[0].max = Some(99.);
         let mixed = search(&item, &opts);
@@ -249,6 +289,46 @@ mod tests {
     }
 
     #[test]
+    fn quick_price_ignores_special_sources_and_strict_filters_keep_their_bounds() {
+        let mut item = Parser::default()
+            .parse(
+                "Rarity: Rare\nVaal Mitts\n--------\nItem Level: 81\n--------\n\
+             +145 to maximum Life (crafted)\n+34% to Lightning Resistance (fractured)\n\
+             18% increased Rarity of Items found (desecrated)\n+22 to Dexterity",
+            )
+            .unwrap();
+        let opts = Filters::default();
+        assert_eq!(item.pricing, Pricing::Quick);
+        let initial = search(&item, &opts);
+        assert_eq!(
+            initial["stats"][0]["filters"],
+            json!([
+                {"id":"explicit.stat_3299347043","value":{"min":145.},"disabled":false},
+                {"id":"explicit.stat_1671376347","value":{"min":34.},"disabled":false},
+                {"id":"explicit.stat_3917489142","value":{"min":18.},"disabled":false}
+            ])
+        );
+        item.stats[2].min = Some(15.);
+        item.stats[2].max = Some(18.);
+        item.stats[2].exact_source = true;
+        let strict = search(&item, &opts);
+        let mut expected = initial.clone();
+        expected["stats"][0]["filters"][2] = json!({
+            "id":"desecrated.stat_3917489142","value":{"min":15.,"max":18.},"disabled":false
+        });
+        assert_eq!(strict, expected);
+        item.select_mode(Pricing::Craft);
+        assert_eq!(
+            search(&item, &opts)["stats"][0]["filters"],
+            json!([
+                {"id":"fractured.stat_1671376347","value":{"min":34.},"disabled":false}
+            ])
+        );
+        item.select_mode(Pricing::Quick);
+        assert_eq!(search(&item, &opts), initial);
+    }
+
+    #[test]
     fn ordinary_life_search_combines_fractured_and_regular_contributions() {
         let mut item = Parser::default()
             .parse(
@@ -265,7 +345,7 @@ mod tests {
                 {"id":"explicit.stat_3299347043","value":{"min":175.},"disabled":false}
             ])
         );
-        item.stats[0].fractured_only = true;
+        item.stats[0].exact_source = true;
         let q = search(&item, &opts);
         assert_eq!(
             q["stats"][0]["filters"],
@@ -369,6 +449,53 @@ mod tests {
     }
 
     #[test]
+    fn attribute_total_has_its_own_range_link_and_relaxation() {
+        use crate::item::{ILVL, TOTAL_ATTRIBUTES};
+        let mut item = Parser::default()
+            .parse("Rarity: Rare\nVaal Mitts\n--------\nItem Level: 81\n--------\n+12 to Dexterity\n+10 to Strength")
+            .unwrap();
+        let opts = Filters::default();
+        let original = search(&item, &opts);
+        assert_eq!(original["stats"][0]["filters"].as_array().unwrap().len(), 2);
+        item.select_total(TOTAL_ATTRIBUTES, true);
+        assert!(item.selected_modifiers().is_empty());
+        for detail in &mut item.details {
+            match detail.id.as_str() {
+                ILVL => detail.selected = true,
+                TOTAL_ATTRIBUTES => detail.max = Some(30.),
+                _ => {}
+            }
+        }
+        let query = search(&item, &opts);
+        assert_eq!(
+            query["stats"][0]["filters"],
+            json!([
+                {"id":"pseudo.pseudo_total_attributes","value":{"min":22., "max":30.},"disabled":false}
+            ])
+        );
+        let url = link("Standard", &query);
+        let encoded = URL_SAFE_NO_PAD
+            .decode(url.rsplit('/').next().unwrap())
+            .unwrap();
+        let decoded: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&encoded[..])).unwrap();
+        assert_eq!(decoded, query);
+        assert!(item.can_relax());
+        item.relax_selected();
+        let relaxed = search(&item, &opts);
+        assert_eq!(
+            relaxed["stats"][0]["filters"][0]["value"],
+            json!({"min":19.,"max":30.})
+        );
+        assert_eq!(
+            relaxed["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+            81.
+        );
+        item.select_best();
+        assert_eq!(search(&item, &opts), original);
+    }
+
+    #[test]
     fn total_resistance_replaces_individual_filters_and_relaxes_independently_of_ilvl() {
         use crate::item::{ILVL, TOTAL_RES};
         let mut item = Parser::default()
@@ -377,7 +504,7 @@ mod tests {
         for detail in &mut item.details {
             detail.selected = matches!(detail.id.as_str(), TOTAL_RES | ILVL);
         }
-        item.use_total_resistance();
+        item.select_total(TOTAL_RES, true);
         item.stats[2].max = Some(155.);
         let search = |item: &Item| {
             query(
@@ -404,6 +531,49 @@ mod tests {
             relaxed["filters"]["type_filters"]["filters"]["ilvl"],
             json!({"min":82.})
         );
+    }
+
+    #[test]
+    fn bulk_currency_preserves_stock_and_uses_a_different_payment_currency() {
+        let mut parser = Parser::default();
+        let mut opts = Filters::default();
+        for text in [
+            include_str!("../examples/potent-liquid-ferocity.txt"),
+            "Редкость: Валюта\nГустая жидкая свирепость\n--------\n",
+        ] {
+            let item = parser.parse(text).unwrap();
+            assert!(item.stats.is_empty() && item.unmatched.is_empty());
+            assert_eq!(item.scout, Some(13881));
+            let default = search(&item, &opts);
+            assert_eq!(
+                default,
+                json!({"status":{"option":"online"},"have":["exalted","divine"],"want":["potent-liquid-ferocity"],"minimum":1})
+            );
+            opts.min_stock = 3;
+            let q = query(&item, &opts, Currency::Divine, TradeMode::InstantBuyout);
+            assert_eq!(q["minimum"], 3);
+            assert_eq!(q["have"], json!(["divine"]));
+            let url = link("Test League", &q);
+            assert!(
+                url.starts_with("https://pathofexile2.com/trade/exchange/poe2/Test%20League/H4sI")
+            );
+            let encoded = URL_SAFE_NO_PAD
+                .decode(url.rsplit('/').next().unwrap())
+                .unwrap();
+            let decoded: Value =
+                serde_json::from_reader(flate2::read::GzDecoder::new(&encoded[..])).unwrap();
+            assert_eq!(decoded, q);
+            opts.regular_search = true;
+            let regular = search(&item, &opts);
+            assert_eq!(regular["type"], "Potent Liquid Ferocity");
+            assert_eq!(regular["status"]["option"], "securable");
+            opts = Filters::default();
+        }
+        let divine = parser
+            .parse("Rarity: Currency\nDivine Orb\n--------\n")
+            .unwrap();
+        assert_eq!(search(&divine, &opts)["have"], json!(["exalted"]));
+        assert_eq!(payment("exalted", Currency::Exalted), Currency::Divine);
     }
 
     #[test]

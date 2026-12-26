@@ -1,7 +1,7 @@
 Localized item names, labels, stat templates and identifiers are derived from
 Sidekick (https://github.com/Sidekick-Poe/Sidekick, see tools/dictionaries.py).
 Path of Exile game content, including the Divine Orb in the app icon and the
-currency icons from https://www.pathofexile.com/api/trade2/data/static,
+currency icons and exchange IDs from https://www.pathofexile.com/api/trade2/data/static,
 belongs to Grinding Gear Games.
 League and item price data: POE2 Scout (https://api.poe2scout.com/swagger).
 Trade listings: https://www.pathofexile.com/api/trade2/

@@ -1,5 +1,5 @@
 //! Offline comparisons within one league and equipment category.
-use crate::item::Item;
+use crate::item::{Item, total_contribution};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,23 @@ struct Index {
 struct Row(f64, Vec<(u16, f64)>);
 #[derive(Deserialize, Serialize)]
 struct Samples(HashMap<String, u16>, Vec<Row>);
+
+enum SampleField {
+    Modifier(u16),
+    Total(HashMap<u16, u8>),
+}
+
+impl SampleField {
+    fn value(&self, row: &[(u16, f64)]) -> Option<f64> {
+        match self {
+            Self::Modifier(id) => row.iter().find(|(i, _)| i == id).map(|(_, v)| *v),
+            Self::Total(columns) => row
+                .iter()
+                .filter_map(|(id, v)| columns.get(id).map(|count| v * f64::from(*count)))
+                .reduce(|a, b| a + b),
+        }
+    }
+}
 
 pub struct Market {
     root: PathBuf,
@@ -163,7 +180,7 @@ impl Market {
 impl Samples {
     fn compare(&self, item: &Item, date: &str) -> Result<Estimate, &'static str> {
         let mut filters = Vec::new();
-        let mut missing = item.details.iter().any(|s| s.selected);
+        let mut missing = item.details.iter().any(|s| s.selected && !s.is_total());
         let mut original = true;
         for stat in item.selected_modifiers() {
             if stat.id == "map_filters.map_tier" {
@@ -171,10 +188,36 @@ impl Samples {
             }
             original &= stat.min == stat.value && stat.max.is_none();
             if let Some(id) = self.0.get(stat.id) {
-                filters.push((*id, stat.min, stat.max, stat.value.unwrap_or(1.0)));
+                filters.push((
+                    SampleField::Modifier(*id),
+                    stat.min,
+                    stat.max,
+                    stat.value.unwrap_or(1.0),
+                ));
             } else {
                 missing = true;
             }
+        }
+        for total in item.details.iter().filter(|s| s.selected && s.is_total()) {
+            // Multiple Trade domains can point to the same StashSage column.
+            let columns: HashMap<_, _> = self
+                .0
+                .iter()
+                .filter_map(|(id, &column)| {
+                    let (group, count) = total_contribution(id)?;
+                    (group == total.id).then_some((column, count))
+                })
+                .collect();
+            if columns.is_empty() {
+                return Err("Один из фильтров доступен только на Trade");
+            }
+            original &= total.min == total.value && total.max.is_none();
+            filters.push((
+                SampleField::Total(columns),
+                total.min,
+                total.max,
+                total.value.unwrap_or(1.),
+            ));
         }
         if filters.is_empty() {
             return Err("Отметьте статы для оценки");
@@ -192,8 +235,8 @@ impl Samples {
             let mut distance = 0.0;
             let mut worst = 0.0_f64;
             let mut shortfall = 0.0;
-            for &(id, min, max, target) in &filters {
-                let Some(&(_, value)) = row.iter().find(|(i, _)| *i == id) else {
+            for &(ref field, min, max, target) in &filters {
+                let Some(value) = field.value(row) else {
                     continue 'sample;
                 };
                 if max.is_some_and(|max| value > max) {
@@ -264,7 +307,72 @@ impl Samples {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::Parser;
+    use crate::item::{Parser, TOTAL_ATTRIBUTES, TOTAL_RES};
+
+    #[test]
+    fn attribute_estimate_counts_each_column_once_and_accepts_mixed_rolls() {
+        let mut item = Parser::default()
+            .parse("Rarity: Rare\nGold Ring\n--------\n+22 to Dexterity")
+            .unwrap();
+        item.select_total(TOTAL_ATTRIBUTES, true);
+        item.details
+            .iter_mut()
+            .find(|s| s.id == TOTAL_ATTRIBUTES)
+            .unwrap()
+            .max = Some(24.);
+        let samples = Samples(
+            HashMap::from([
+                ("explicit.stat_3261801346".into(), 1),
+                ("fractured.stat_3261801346".into(), 1),
+                ("explicit.stat_4080418644".into(), 2),
+                ("explicit.stat_1379411836".into(), 3),
+                ("explicit.stat_2897413282".into(), 3),
+                ("explicit.stat_538848803".into(), 4),
+            ]),
+            vec![
+                Row(10., vec![(1, 22.)]),
+                Row(11., vec![(1, 10.), (2, 12.)]),
+                Row(12., vec![(3, 8.)]),
+                Row(13., vec![(4, 11.)]),
+                Row(1., vec![(1, 11.)]),
+                Row(1., vec![(3, 4.)]),
+                Row(1., vec![(2, 25.)]),
+                Row(1., vec![(5, 23.)]),
+            ],
+        );
+        assert_eq!(
+            samples.compare(&item, "").unwrap().prices,
+            [10., 11., 12., 13.]
+        );
+    }
+
+    #[test]
+    fn both_totals_accept_other_elements_but_exclude_chaos() {
+        let mut item = Parser::default()
+            .parse(
+                "Rarity: Rare\nGold Ring\n--------\n+22 to Dexterity\n+34% to Lightning Resistance",
+            )
+            .unwrap();
+        item.select_total(TOTAL_ATTRIBUTES, true);
+        item.select_total(TOTAL_RES, true);
+        let samples = Samples(
+            HashMap::from([
+                ("explicit.stat_4080418644".into(), 1),
+                ("explicit.stat_3372524247".into(), 2),
+                ("explicit.stat_4220027924".into(), 3),
+                ("explicit.stat_2901986750".into(), 4),
+                ("explicit.stat_2923486259".into(), 5),
+            ]),
+            vec![
+                Row(10., vec![(1, 22.), (2, 34.)]),
+                Row(11., vec![(1, 22.), (2, 10.), (3, 24.)]),
+                Row(12., vec![(1, 22.), (4, 12.)]),
+                Row(1., vec![(1, 22.), (5, 50.)]),
+                Row(1., vec![(2, 50.)]),
+            ],
+        );
+        assert_eq!(samples.compare(&item, "").unwrap().prices, [10., 11., 12.]);
+    }
 
     #[test]
     fn comparable_rolls_are_not_diluted_by_expensive_outliers() {

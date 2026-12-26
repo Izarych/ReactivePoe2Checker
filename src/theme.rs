@@ -137,18 +137,24 @@ pub fn button(ui: &mut Ui, p: Palette, label: &str, width: f32) -> bool {
     .clicked()
 }
 
-pub fn currency(ui: &mut Ui, choice: &mut Currency, width: f32) -> bool {
-    let old = *choice;
+pub fn currency(ui: &mut Ui, choice: &mut Currency, width: f32, want: Option<&str>) -> bool {
+    let old = want.map_or(*choice, |id| crate::trade::payment(id, *choice));
+    let mut selected = old;
     egui::ComboBox::from_id_salt("price-currency")
         .width(width)
         .truncate()
-        .selected_text(choice.trade().1)
+        .selected_text(selected.trade().1)
         .show_ui(ui, |ui| {
             for option in Currency::ALL {
-                ui.selectable_value(choice, option, option.trade().1);
+                if want.is_none_or(|id| crate::trade::payment(id, option) == option) {
+                    ui.selectable_value(&mut selected, option, option.trade().1);
+                }
             }
         });
-    old != *choice
+    if selected != old {
+        *choice = selected;
+    }
+    selected != old
 }
 
 pub fn trade_mode(ui: &mut Ui, choice: &mut TradeMode, width: f32) -> bool {
@@ -163,6 +169,14 @@ pub fn trade_mode(ui: &mut Ui, choice: &mut TradeMode, width: f32) -> bool {
             }
         });
     old != *choice
+}
+
+pub fn amount(value: f64) -> String {
+    let digits = if value > 0. && value < 0.1 { 6 } else { 2 };
+    format!("{value:.digits$}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .into()
 }
 
 /// One horizontal strip of square icons, in the same order as the Trade IDs.
@@ -187,7 +201,12 @@ impl CurrencyIcons {
 
     pub fn price(&self, ui: &mut Ui, price: &Price, color: Color) {
         const SIZE: f32 = 17.;
-        let value = bold(price.amount.to_string(), 16., color);
+        let text = if price.stock.is_some() {
+            amount(price.amount)
+        } else {
+            price.amount.to_string()
+        };
+        let value = bold(text, 16., color);
         let currency = price.currency.as_str();
         let index = self.labels.binary_search_by_key(&currency, |&(id, _)| id);
         if let Ok(index) = index {
@@ -206,6 +225,11 @@ impl CurrencyIcons {
                 .union(ui.add(egui::Label::new(value).truncate()))
                 .on_hover_ui(|ui| {
                     ui.label(format!("{} {}", price.amount, self.labels[index].1));
+                    if price.stock.is_some()
+                        && let Some((lot, _)) = price.description.first()
+                    {
+                        ui.label(lot);
+                    }
                     if currency != "exalted"
                         && let Some(total) = price.exalted
                     {

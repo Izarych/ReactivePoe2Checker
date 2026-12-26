@@ -1,0 +1,13 @@
+Item Class: Stackable Currency
+Rarity: Currency
+Potent Liquid Ferocity
+--------
+Stack Size: 1/10
+--------
+Removes a random modifier and Augments a Rare Basic Jewel with a new guaranteed Crafted modifier
+--------
+Any Jewel: (40-60)% increased Effect of Suffixes
+OR: (40-60)% increased Effect of Prefixes
+--------
+Can be used at The Withered Willow to Instil Amulets with a Notable Passive Skill.
+Right click this item then left click a Rare Jewel to apply it.

@@ -1,10 +1,8 @@
-"""Rebuild the offline PoE 2 Trade currency strip (requires Pillow)."""
+"""Rebuild Trade exchange IDs and the currency icon strip (icons require Pillow)."""
 import io
 import json
 import urllib.request
 from pathlib import Path
-
-from PIL import Image
 
 OUT = Path(__file__).resolve().parents[1] / "assets"
 SIZE = 40
@@ -18,8 +16,21 @@ def download(url):
         return response.read()
 
 
+def exchange_ids(groups):
+    ids = {x["text"]: x["id"] for group in groups for x in group["entries"]
+           if x["id"] != "sep" and x.get("text")}
+    (OUT.parent / "data" / "exchange.json").write_text(
+        json.dumps(ids, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8", newline="\n"
+    )
+    print(f"Prepared {len(ids)} exchange IDs")
+
+
 def main():
+    from PIL import Image
+
     data = json.loads(download("https://www.pathofexile.com/api/trade2/data/static"))
+    exchange_ids(data["result"])
     group = next(group for group in data["result"] if group["id"] == "Currency")
     entries = sorted((item for item in group["entries"] if item.get("image")),
                      key=lambda item: item["id"])

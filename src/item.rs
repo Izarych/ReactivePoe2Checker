@@ -28,6 +28,8 @@ struct Labels {
     prefix: String,
     suffix: String,
     fractured: String,
+    desecrated: String,
+    crafted: String,
     implicit: String,
     unidentified: String,
 }
@@ -113,11 +115,39 @@ pub enum Pricing {
     Quick,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ModSource {
+    Fractured,
+    Desecrated,
+    Crafted,
+}
+
+impl ModSource {
+    pub fn from_domain(domain: &str) -> Option<Self> {
+        match domain {
+            "fractured" => Some(Self::Fractured),
+            "desecrated" => Some(Self::Desecrated),
+            "crafted" => Some(Self::Crafted),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fractured => "Fractured",
+            Self::Desecrated => "Desecrated",
+            Self::Crafted => "Crafted",
+        }
+    }
+}
+
 pub struct Stat {
     pub label: String,
     pub id: String,
-    explicit_id: Option<String>,
-    pub fractured_only: bool,
+    // Keep the original Trade ID for strict searches and the matching
+    // explicit ID for comparisons that ignore how the affix was obtained.
+    special: Option<(ModSource, String)>,
+    pub exact_source: bool,
     pub selected: bool,
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -172,8 +202,8 @@ impl Stat {
         Self {
             label: line.into(),
             id: id.into(),
-            explicit_id: None,
-            fractured_only: false,
+            special: None,
+            exact_source: false,
             selected: false,
             min: value,
             max: None,
@@ -188,15 +218,14 @@ impl Stat {
         }
     }
 
-    pub fn can_toggle_fracture(&self) -> bool {
-        self.explicit_id.is_some()
+    pub fn source(&self) -> Option<ModSource> {
+        self.special.as_ref().map(|(source, _)| *source)
     }
 
     pub fn trade_id(&self) -> &str {
-        if self.fractured_only {
-            &self.id
-        } else {
-            self.explicit_id.as_deref().unwrap_or(&self.id)
+        match &self.special {
+            Some((_, explicit)) if !self.exact_source => explicit,
+            _ => &self.id,
         }
     }
 
@@ -251,28 +280,46 @@ impl Stat {
         }
     }
 
-    fn elemental_resistances(&self) -> u8 {
-        match self.id.split_once(".stat_").map(|(_, key)| key) {
-            Some(
-                "3372524247" | "4220027924" | "1671376347" | "3393628375" | "3465022881"
-                | "378817135",
-            ) => 1,
-            Some("2915988346" | "3441501978" | "4277795662") => 2,
-            Some("2901986750") => 3,
-            _ => 0,
-        }
+    pub fn is_total(&self) -> bool {
+        matches!(self.id.as_str(), TOTAL_RES | TOTAL_ATTRIBUTES)
     }
 }
 
 pub const TOTAL_RES: &str = "pseudo.pseudo_total_elemental_resistance";
+pub const TOTAL_ATTRIBUTES: &str = "pseudo.pseudo_total_attributes";
 pub const ILVL: &str = "type_filters.ilvl";
 pub const QUALITY: &str = "type_filters.quality";
 pub const EMPTY_PREFIX: &str = "pseudo.pseudo_number_of_empty_prefix_mods";
 pub const EMPTY_SUFFIX: &str = "pseudo.pseudo_number_of_empty_suffix_mods";
 
+// A flat roll contributes once per affected attribute or element. Chaos
+// never counts, even when it shares an affix with an elemental resistance.
+pub fn total_contribution(id: &str) -> Option<(&'static str, u8)> {
+    match id.split_once(".stat_")?.1 {
+        "4080418644" | "3261801346" | "328541901" => Some((TOTAL_ATTRIBUTES, 1)),
+        "538848803" | "1535626285" | "2300185227" => Some((TOTAL_ATTRIBUTES, 2)),
+        "1379411836" | "2897413282" => Some((TOTAL_ATTRIBUTES, 3)),
+        "3372524247" | "4220027924" | "1671376347" | "3393628375" | "3465022881" | "378817135" => {
+            Some((TOTAL_RES, 1))
+        }
+        "2915988346" | "3441501978" | "4277795662" => Some((TOTAL_RES, 2)),
+        "2901986750" => Some((TOTAL_RES, 3)),
+        _ => None,
+    }
+}
+
 impl Item {
+    pub fn exchange_id(&self) -> Option<&'static str> {
+        static IDS: LazyLock<HashMap<String, String>> =
+            LazyLock::new(|| serde_json::from_str(include_str!("../data/exchange.json")).unwrap());
+        if self.rarity != "Currency" {
+            return None;
+        }
+        IDS.get(&self.base).map(String::as_str)
+    }
+
     pub fn selected_modifiers(&self) -> Vec<SearchStat<'_>> {
-        // A fractured hybrid and a regular roll can contribute to the same
+        // Different sources of the same modifier can contribute to one
         // explicit total. Keep both editable so a strict search can split them.
         let mut selected: Vec<SearchStat<'_>> = Vec::new();
         for stat in self.stats.iter().filter(|s| s.selected) {
@@ -311,10 +358,15 @@ impl Item {
         }
     }
 
-    pub fn use_total_resistance(&mut self) {
-        for stat in &mut self.stats {
-            if stat.elemental_resistances() > 0 {
-                stat.selected = false;
+    pub fn select_total(&mut self, id: &str, enabled: bool) {
+        if let Some(detail) = self.details.iter_mut().find(|s| s.id == id) {
+            detail.selected = enabled;
+            if enabled {
+                for stat in &mut self.stats {
+                    if total_contribution(&stat.id).is_some_and(|(group, _)| group == id) {
+                        stat.selected = false;
+                    }
+                }
             }
         }
     }
@@ -322,7 +374,7 @@ impl Item {
     pub fn can_relax(&self) -> bool {
         self.stats
             .iter()
-            .chain(self.details.iter().filter(|s| s.id == TOTAL_RES))
+            .chain(self.details.iter().filter(|s| s.is_total()))
             .any(|s| s.selected && s.min.is_some())
     }
 
@@ -331,7 +383,7 @@ impl Item {
         for stat in self
             .stats
             .iter_mut()
-            .chain(self.details.iter_mut().filter(|s| s.id == TOTAL_RES))
+            .chain(self.details.iter_mut().filter(|s| s.is_total()))
             .filter(|s| s.selected)
         {
             if let Some(min) = &mut stat.min {
@@ -370,7 +422,7 @@ impl Item {
         if self.pricing == Pricing::Craft {
             for stat in &mut self.stats {
                 stat.selected = stat.id.starts_with("fractured.");
-                stat.fractured_only = stat.selected;
+                stat.exact_source = stat.selected;
                 stat.reset_range();
             }
             return;
@@ -382,7 +434,7 @@ impl Item {
             std::cmp::Reverse((badge, s.priority >= 50, s.priority.saturating_add(bonus)))
         });
         for (i, stat) in stats.into_iter().enumerate() {
-            stat.fractured_only = false;
+            stat.exact_source = false;
             stat.selected = i < 3
                 && (stat.priority >= 50 || stat.rating.is_some_and(|r| r.badge != Badge::None));
             stat.reset_range();
@@ -515,6 +567,12 @@ fn modifier_kind(header: &str, labels: &Labels) -> &'static str {
     if header.contains(&labels.fractured) {
         return "fractured";
     }
+    if header.contains(&labels.desecrated) {
+        return "desecrated";
+    }
+    if header.contains(&labels.crafted) {
+        return "crafted";
+    }
     if header.contains(&labels.implicit) {
         return "implicit";
     }
@@ -597,16 +655,19 @@ fn modifier(
     } else {
         *weight
     };
-    let mut stat = Stat::new(line, id, value, priority);
-    if let Some(key) = id.strip_prefix("fractured.") {
-        stat.explicit_id = choices
-            .iter()
-            .find(|t| t.0.strip_prefix("explicit.") == Some(key))
-            .map(|t| t.0.clone());
-    }
+    let mut stat = Stat::new(text, id, value, priority);
     stat.inverted = key != template;
-    if kind != "explicit" && line == text {
-        stat.label = format!("{line} ({kind})");
+    // Implicits, runes and enchants are separate Trade filters, even if
+    // their descriptions happen to match an explicit modifier.
+    if let Some(source) = ModSource::from_domain(kind)
+        && let Some((_, suffix)) = id.split_once('.')
+        && let Some(explicit) = choices
+            .iter()
+            .find(|t| t.0.strip_prefix("explicit.") == Some(suffix))
+    {
+        stat.special = Some((source, explicit.0.clone()));
+    } else if kind != "explicit" {
+        stat.label = format!("{text} ({kind})");
     }
     Some(stat)
 }
@@ -701,6 +762,10 @@ impl Parser {
             unmatched: vec![],
             original: input.trim().into(),
         };
+        // Currency descriptions describe effects on other items, not rolls.
+        if item.exchange_id().is_some() {
+            return Ok(item);
+        }
         let equipment = item.category.as_deref().is_some_and(|class| {
             class.starts_with("weapon.")
                 || (class.starts_with("armour.") && class != "armour.quiver")
@@ -876,20 +941,22 @@ impl Parser {
                 0,
             ));
         }
-        let mut elements = 0;
-        let mut total = 0.;
-        for s in &item.stats {
-            let count = s.elemental_resistances();
-            elements += count as usize;
-            total += s.value.unwrap_or_default() * count as f64;
-        }
-        if elements > 1 && total > 0. {
-            item.details.push(Stat::new(
-                "Сумма сопротивлений огню, холоду и молнии",
-                TOTAL_RES,
-                Some(total),
-                0,
-            ));
+        for (id, suffix) in [
+            (TOTAL_ATTRIBUTES, " total to Attributes"),
+            (TOTAL_RES, "% total Elemental Resistance"),
+        ] {
+            let total: f64 = item
+                .stats
+                .iter()
+                .filter_map(|stat| {
+                    let (group, count) = total_contribution(&stat.id)?;
+                    (group == id).then_some(stat.value? * f64::from(count))
+                })
+                .sum();
+            if total > 0. {
+                item.details
+                    .push(Stat::new(&format!("+{total}{suffix}"), id, Some(total), 0));
+            }
         }
         item.details.sort_by_key(|s| match s.id.as_str() {
             ILVL => 0,
@@ -1087,7 +1154,14 @@ mod tests {
         let item = Parser::default().parse(input).unwrap();
         assert!(item.unmatched.is_empty());
         assert_eq!(item.stats.len(), 6);
-        assert_eq!(item.details.len(), 4);
+        assert_eq!(item.details.len(), 5);
+        let total = item
+            .details
+            .iter()
+            .find(|s| s.id == TOTAL_ATTRIBUTES)
+            .unwrap();
+        assert_eq!(total.min, Some(35.));
+        assert!(!total.selected);
         assert_eq!(item.stats[0].id, "explicit.stat_53045048");
         assert_eq!(item.stats[1].id, "explicit.stat_124859000");
         assert_eq!(item.stats[1].label, "41% increased Evasion Rating");
@@ -1119,13 +1193,103 @@ mod tests {
         assert_eq!(item.stats[1].ranges, [(25., 29.), (37., 45.)]);
         assert_eq!(item.stats[0].tier, None);
         assert_eq!(item.stats[2].id, "desecrated.stat_3299347043");
+        assert_eq!(item.stats[2].trade_id(), "explicit.stat_3299347043");
+        assert_eq!(item.stats[2].source(), Some(ModSource::Desecrated));
         assert_eq!(item.stats[2].min, Some(157.));
         assert_eq!(item.stats[3].id, "crafted.stat_3917489142");
+        assert_eq!(item.stats[3].trade_id(), "explicit.stat_3917489142");
+        assert_eq!(item.stats[3].source(), Some(ModSource::Crafted));
+        assert_eq!(item.stats[0].trade_id(), "implicit.stat_3917489142");
+        assert_eq!(item.stats[0].source(), None);
         assert_eq!(item.stats[4].id, "explicit.stat_4220027924");
         assert_eq!(
             ROLL_RANGE.replace_all("1.5(1.0-2.0)% (implicit)", "$1"),
             "1.5% (implicit)"
         );
+    }
+
+    #[test]
+    fn special_affixes_are_recognized_from_localized_headers_and_plain_text() {
+        let mut parser = Parser::default();
+        let mut item = parser
+            .parse(
+                "Редкость: Редкий\nПерчатки\n--------\n\
+            { Очернённое Суффикс (Уровень: 1) }\n18% повышение редкости найденных предметов\n\
+            { Ремесленное Префикс (Уровень: 2) }\n+145 к максимуму здоровья",
+            )
+            .unwrap();
+        assert_eq!(item.stats[0].source(), Some(ModSource::Desecrated));
+        assert_eq!(item.stats[0].trade_id(), "explicit.stat_3917489142");
+        assert_eq!(item.stats[1].source(), Some(ModSource::Crafted));
+        item.stats[1].exact_source = true;
+        assert_eq!(item.stats[1].trade_id(), "crafted.stat_3299347043");
+        let item = parser
+            .parse(
+                "Rarity: Rare\nVaal Mitts\n--------\n\
+            +185 to Armour (desecrated)\n+145 to maximum Life (crafted)\n\
+            +34% to Lightning Resistance (fractured)\n+12% to Lightning Resistance (rune)",
+            )
+            .unwrap();
+        assert_eq!(item.stats[0].id, "desecrated.stat_3484657501");
+        assert_eq!(item.stats[0].trade_id(), "explicit.stat_3484657501");
+        assert_eq!(item.stats[0].label, "+185 to Armour");
+        assert_eq!(item.stats[1].trade_id(), "explicit.stat_3299347043");
+        assert_eq!(item.stats[2].trade_id(), "explicit.stat_1671376347");
+        assert_eq!(item.stats[3].trade_id(), "rune.stat_1671376347");
+    }
+
+    #[test]
+    fn elemental_total_excludes_chaos_and_maximum_resistance() {
+        let mut parser = Parser::default();
+        let mut item = parser.parse("Rarity: Rare\nGold Ring\n--------\n+5% to all Elemental Resistances (implicit)\n+8% to Fire and Cold Resistances\n+10% to Lightning and Chaos Resistances\n+30% to Chaos Resistance\n+2% to Maximum Cold Resistance").unwrap();
+        assert!(item.unmatched.is_empty());
+        item.select_total(TOTAL_RES, true);
+        let total = item.details.iter().find(|s| s.id == TOTAL_RES).unwrap();
+        assert_eq!(total.label, "+41% total Elemental Resistance");
+        assert_eq!(total.min, Some(41.));
+        assert!(item.stats[3].selected);
+        let chaos = parser
+            .parse("Rarity: Rare\nGold Ring\n--------\n+30% to Chaos Resistance")
+            .unwrap();
+        assert!(!chaos.details.iter().any(Stat::is_total));
+    }
+
+    #[test]
+    fn attribute_total_counts_flat_bonuses_once_for_each_affected_attribute() {
+        let mut parser = Parser::default();
+        for (text, expected) in [
+            (
+                "Rarity: Rare\nGold Ring\n--------\n+10 to all Attributes (implicit)\n\
+             +4 to Strength and Dexterity (desecrated)\n+12 to Intelligence (fractured)\n\
+             +6 to Strength (rune)\n35% reduced Attribute Requirements",
+                Some(56.),
+            ),
+            (
+                "Редкость: Редкий\nПерчатки\n--------\n+12 к ловкости\n+10 к силе и интеллекту\n\
+             +5 ко всем характеристикам",
+                Some(47.),
+            ),
+            (
+                "Rarity: Rare\nGold Ring\n--------\n+11 to Dexterity and Intelligence\n\
+             +8 to all Attributes (crafted)",
+                Some(46.),
+            ),
+            (
+                "Rarity: Rare\nGold Ring\n--------\nRequires: Level 45, 80 Dex\n\
+             35% reduced Attribute Requirements\n+1 to all Attributes per Level",
+                None,
+            ),
+        ] {
+            let item = parser.parse(text).unwrap();
+            assert_eq!(
+                item.details
+                    .iter()
+                    .find(|s| s.id == TOTAL_ATTRIBUTES)
+                    .and_then(|s| s.value),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[test]

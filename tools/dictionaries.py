@@ -86,6 +86,8 @@ def labels(lang, texts):
         "prefix": texts["modDescriptionPrefix"].split("#")[0].rstrip(' "«「'),
         "suffix": texts["modDescriptionSuffix"].split("#")[0].rstrip(' "«「'),
         "fractured": texts["modDescriptionFractured"].replace("#", "").strip(),
+        "desecrated": texts["modDescriptionDesecrated"].replace("#", "").strip(),
+        "crafted": texts["modDescriptionCrafted"].replace("#", "").strip(),
         "implicit": texts["modDescriptionImplicit"],
         "unidentified": texts["itemPropertyUnidentified"],
     }

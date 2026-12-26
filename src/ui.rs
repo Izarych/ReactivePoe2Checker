@@ -6,7 +6,9 @@ use crate::{
     platform::{self, Action, Bindings, Window},
     scout::{Event, Key, League, Scout},
     startup,
-    theme::{self, CurrencyIcons, GOLD, MUTED, Palette, TEXT, bold, button, card, currency, hint},
+    theme::{
+        self, CurrencyIcons, GOLD, MUTED, Palette, TEXT, amount, bold, button, card, currency, hint,
+    },
     trade, tray, update,
 };
 use eframe::egui::{
@@ -667,7 +669,7 @@ impl Checker {
             });
             ui.horizontal(|ui| {
                 ui.add_sized([88., 30.], egui::Label::new("Валюта"));
-                currency(ui, &mut self.draft.currency, ui.available_width());
+                currency(ui, &mut self.draft.currency, ui.available_width(), None);
             });
             ui.horizontal(|ui| {
                 ui.add_sized([88., 30.], egui::Label::new("Покупка"));
@@ -735,12 +737,20 @@ impl Checker {
             .iter()
             .find(|l| l.value == league && l.base_currency_api_id == "exalted")
             .and_then(|l| l.divine_price);
-        // The local sample does not distinguish craftable or fractured bases.
+        // The local sample does not distinguish the source of a modifier.
         let unchanged = self.filters.rarity(item) == item.rarity
             && item.pricing != Pricing::Craft
-            && !item.stats.iter().any(|s| s.selected && s.fractured_only)
+            && !item.stats.iter().any(|s| s.selected && s.exact_source)
             && !(item.corrupted && !self.filters.any_corruption);
-        let (label, tip) = if let State::Done(rows) = &self.search.state
+        let (label, tip) = if item.exchange_id().is_some()
+            && !self.filters.regular_search
+            && let Some(Ok(value)) = &self.quote
+        {
+            (
+                price_text(*value, div, false),
+                "POE2 Scout · рыночная цена за одну штуку".into(),
+            )
+        } else if let State::Done(rows) = &self.search.state
             && let Some(label) = listing_price(rows, false)
         {
             (
@@ -825,7 +835,14 @@ impl Checker {
         let mut relax = false;
         // Keep the search presets and a few listings visible on short screens.
         let remaining = ui.available_height();
-        let reserved = if remaining >= 475. { 250. } else { 201. };
+        let has_totals = item.details.iter().any(Stat::is_total);
+        let reserved = if remaining < 475. {
+            201.
+        } else if has_totals {
+            226.
+        } else {
+            250.
+        };
         let visible = ((remaining - reserved + 2.) / 24.).floor().max(3.);
         ui.spacing_mut().scroll = egui::style::ScrollStyle {
             foreground_color: true,
@@ -834,34 +851,50 @@ impl Checker {
         };
         egui::ScrollArea::vertical()
             .id_salt(("stats", &item.original))
-            .max_height(visible * 24. - 2.)
+            .max_height(visible * 24. - 2. + if has_totals { filters::TOTAL_GAP } else { 0. })
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 stats_changed |= filters::properties(ui, item, p);
             });
         let (mode_changed, mut run) = filters::modes(ui, item, &mut self.filters, p);
         stats_changed |= mode_changed;
+        let exchange = item.exchange_id().filter(|_| !self.filters.regular_search);
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
             ui.spacing_mut().item_spacing.x = 6.;
             ui.spacing_mut().interact_size.y = 31.;
             let width = (ui.available_width() - 6.) * 0.53;
-            filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, width);
-            filters_changed |= currency(ui, &mut self.currency, ui.available_width());
+            if exchange.is_some() {
+                ui.label("Stock ≥");
+                self.filters.min_stock = self.filters.min_stock.max(1);
+                filters_changed |= ui
+                    .add_sized(
+                        [68., 30.],
+                        egui::DragValue::new(&mut self.filters.min_stock).range(1..=999999),
+                    )
+                    .on_hover_text("Минимальный запас у продавца")
+                    .changed();
+            } else {
+                filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, width);
+            }
+            filters_changed |= currency(ui, &mut self.currency, ui.available_width(), exchange);
         });
         let mut open = false;
         let mut copy = false;
         ui.horizontal(|ui| {
             let width = ui.available_width();
             let loading = matches!(self.search.state, State::Loading);
-            ui.add_enabled_ui(!loading && item.can_relax(), |ui| {
-                relax = ui
-                    .add_sized([70., 35.], egui::Button::new(bold("−10%", 14., p.accent)))
-                    .on_hover_text("Снизить минимумы выбранных свойств на 10% и сразу искать")
-                    .clicked();
-            });
+            let hide_relax = item.exchange_id().is_some();
+            if !hide_relax {
+                ui.add_enabled_ui(!loading && item.can_relax(), |ui| {
+                    relax = ui
+                        .add_sized([70., 35.], egui::Button::new(bold("−10%", 14., p.accent)))
+                        .on_hover_text("Снизить минимумы выбранных свойств на 10% и сразу искать")
+                        .clicked();
+                });
+            }
             ui.add_enabled_ui(!loading, |ui| {
-                run |= button(ui, p, "Поиск", width - 256.);
+                run |= button(ui, p, "Поиск", width - if hide_relax { 178. } else { 256. });
             });
             open = ui
                 .add_sized([110., 35.], egui::Button::new("PoE Trade ↗"))
@@ -891,14 +924,24 @@ impl Checker {
             &self.search.state,
             &mut self.currency_icons,
             &mut self.sort,
-            &mut self.filters.listed,
+            exchange.is_none().then_some(&mut self.filters.listed),
         );
-        run |= previous_sort != self.sort || previous_period != self.filters.listed;
+        if exchange.is_some()
+            && let State::Done(rows) = &mut self.search.state
+        {
+            if previous_sort != self.sort {
+                rows.sort(self.sort);
+            }
+        } else {
+            run |= previous_sort != self.sort || previous_period != self.filters.listed;
+        }
         if run || open || copy {
             let request = self.request();
             if open || copy {
                 let url = match &self.search.state {
-                    State::Done(rows) => trade::result_link(&request.league, &rows.id),
+                    State::Done(rows) => {
+                        trade::result_link(&request.league, &rows.id, &request.filters)
+                    }
                     _ => trade::link(&request.league, &request.filters),
                 };
                 if open {
@@ -916,13 +959,6 @@ impl Checker {
 }
 
 type DisplayPrice = (String, Option<f64>);
-
-fn amount(value: f64) -> String {
-    format!("{value:.2}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .into()
-}
 
 fn price_text(exalted: f64, divine: Option<f64>, minimum: bool) -> DisplayPrice {
     let prefix = if minimum { "от" } else { "≈" };
@@ -997,17 +1033,20 @@ fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
     }
 }
 
-fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
+fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: &[Stat]) -> bool {
     let mut changed = false;
     let height = 20.;
-    let detail = stat.id.contains("_filters.") || stat.id.starts_with("pseudo.");
+    let detail =
+        stat.id.contains("_filters.") || (stat.id.starts_with("pseudo.") && !stat.is_total());
     let stepper = matches!(stat.id.as_str(), ILVL | QUALITY);
-    let fracture = stat.can_toggle_fracture();
+    let source = stat.source();
     let fill = if stat.selected { p.active } else { p.card };
-    let color = if fracture {
-        GOLD
+    let color = if let Some(source) = source {
+        filters::source_color(source)
     } else if stat.selected {
         TEXT
+    } else if stat.is_total() {
+        p.accent
     } else if detail {
         Color32::from_rgb(205, 209, 224)
     } else {
@@ -1020,8 +1059,15 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let controls = if stepper { 136. } else if fracture { 186. } else if stat.value.is_some() { 108. } else { 0. };
-                let width = ui.available_width() - controls;
+                let controls = if stepper {
+                    136.
+                } else if stat.value.is_some() {
+                    108.
+                } else {
+                    0.
+                };
+                let width =
+                    ui.available_width() - controls - if source.is_some() { 24. } else { 0. };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
                 if stat.selected {
                     let bar = egui::Rect::from_center_size(
@@ -1034,12 +1080,25 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
                     ui.painter()
                         .rect_filled(rect, 4., Color32::from_white_alpha(10));
                 }
-                let offset = if badges && !detail { 28. } else { 8. };
-                if let Some(rating) = stat.rating {
+                let offset = if stat.is_total() || (badges && !detail) {
+                    28.
+                } else {
+                    8.
+                };
+                if stat.is_total() {
+                    ui.painter().text(
+                        rect.left_center() + vec2(16., 0.),
+                        egui::Align2::CENTER_CENTER,
+                        "Σ",
+                        egui::FontId::new(15., egui::FontFamily::Name("semibold".into())),
+                        p.accent,
+                    );
+                } else if let Some(rating) = stat.rating {
                     draw_badge(ui, rect.left_center() + vec2(16., 0.), rating.badge);
                 }
                 let tiers = if stat.parts.is_empty() {
-                    stat.tier.map(|tier| format!("{}{tier}", stat.affix.unwrap_or('T')))
+                    stat.tier
+                        .map(|tier| format!("{}{tier}", stat.affix.unwrap_or('T')))
                 } else {
                     let parts = stat
                         .parts
@@ -1065,13 +1124,20 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
                 let label = match stat.id.as_str() {
                     ILVL => format!("Уровень предмета: {}", stat.value.unwrap_or_default()),
                     QUALITY => format!("Качество: {}%", stat.value.unwrap_or_default()),
-                    "req_filters.lvl" => format!("Требуемый уровень: {}", stat.value.unwrap_or_default()),
-                    "equipment_filters.rune_sockets" => format!("Гнёзда: {}", stat.value.unwrap_or_default()),
+                    "req_filters.lvl" => {
+                        format!("Требуемый уровень: {}", stat.value.unwrap_or_default())
+                    }
+                    "equipment_filters.rune_sockets" => {
+                        format!("Гнёзда: {}", stat.value.unwrap_or_default())
+                    }
                     "equipment_filters.ar" => format!("Броня: {}", stat.value.unwrap_or_default()),
-                    "equipment_filters.ev" => format!("Уклонение: {}", stat.value.unwrap_or_default()),
-                    "equipment_filters.es" => format!("Энергетический щит: {}", stat.value.unwrap_or_default()),
-                    crate::item::TOTAL_RES => format!("Сумма стихийных сопротивлений: {}%", stat.value.unwrap_or_default()),
-                    _ => stat.label.trim_end_matches(" (fractured)").trim_end_matches(" (implicit)").to_owned(),
+                    "equipment_filters.ev" => {
+                        format!("Уклонение: {}", stat.value.unwrap_or_default())
+                    }
+                    "equipment_filters.es" => {
+                        format!("Энергетический щит: {}", stat.value.unwrap_or_default())
+                    }
+                    _ => stat.label.trim_end_matches(" (implicit)").to_owned(),
                 };
                 let job = egui::text::LayoutJob {
                     wrap: egui::text::TextWrapping::truncate_at_width(
@@ -1100,6 +1166,33 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
                 if response
                     .on_hover_ui(|ui| {
                         ui.label(&stat.label);
+                        if stat.is_total() {
+                            ui.label(if stat.id == crate::item::TOTAL_ATTRIBUTES {
+                                "Сила, ловкость и интеллект в любой комбинации."
+                            } else {
+                                "Огонь, холод и молния в любой комбинации. Хаос не учитывается."
+                            });
+                            ui.label(hint("Заменяет отдельные фильтры:"));
+                            for part in components {
+                                if crate::item::total_contribution(&part.id)
+                                    .is_some_and(|(group, _)| group == stat.id)
+                                {
+                                    ui.colored_label(
+                                        part.source().map_or(filters::MOD, filters::source_color),
+                                        &part.label,
+                                    );
+                                }
+                            }
+                            ui.label(hint("Выбор отдельного свойства отключает эту сумму."));
+                        }
+                        if let Some(source) = source {
+                            let mode = if stat.exact_source {
+                                "только этот тип"
+                            } else {
+                                "поиск по значению"
+                            };
+                            ui.colored_label(color, format!("{} · {mode}", source.name()));
+                        }
                         for (line, tier) in &stat.parts {
                             ui.label(match tier {
                                 Some(t) => format!("T{t} · {line}"),
@@ -1146,21 +1239,8 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
                     stat.selected = !stat.selected;
                     changed = true;
                 }
-                if fracture {
-                    let (name, tint) = if stat.fractured_only { ("Fractured", GOLD) } else { ("Обычное", filters::MOD) };
-                    let button = egui::Button::new(bold(name, 12., tint))
-                        .fill(p.bg)
-                        .stroke((1., if stat.fractured_only {GOLD.gamma_multiply(0.65)} else {p.edge}));
-                    if ui.add_sized([74., height], button)
-                        .on_hover_text(if stat.fractured_only {
-                            "Только закреплённое свойство. Нажмите для обычного поиска без требования Fractured."
-                        } else {
-                            "Свойство на предмете закреплено. Нажмите, чтобы искать только Fractured."
-                        }).clicked() {
-                        stat.fractured_only = !stat.fractured_only;
-                        stat.selected = true;
-                        changed = true;
-                    }
+                if let Some(source) = source {
+                    changed |= filters::source_lock(ui, stat, source);
                 }
                 changed |= if stepper {
                     filters::stepper(ui, stat, p)
@@ -1172,13 +1252,13 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
     changed
 }
 
-fn columns(rect: egui::Rect, weapon: bool) -> [egui::Rect; 6] {
+fn columns(rect: egui::Rect, weapon: bool, bulk: bool) -> [egui::Rect; 6] {
     let mut left = rect.left() + 6.;
     let dps = if weapon { 49. } else { 0. };
     [
-        74.,
-        34.,
-        39.,
+        if bulk { 99. } else { 74. },
+        if bulk { 48. } else { 34. },
+        if bulk { 0. } else { 39. },
         dps,
         (rect.width() - 275. - dps).max(40.),
         116.,
@@ -1212,7 +1292,7 @@ fn listings_ui(
     state: &State,
     icons: &mut Option<CurrencyIcons>,
     sort: &mut Sort,
-    listed: &mut usize,
+    listed: Option<&mut usize>,
 ) {
     ui.horizontal(|ui| {
         ui.label(bold("Предложения", 15., TEXT));
@@ -1220,6 +1300,10 @@ fn listings_ui(
             ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let Some(listed) = listed else {
+                ui.label(hint("В сети · цена за 1 шт."));
+                return;
+            };
             ui.spacing_mut().button_padding = vec2(7., 2.);
             ui.spacing_mut().interact_size.y = 23.;
             egui::ComboBox::from_id_salt("listed")
@@ -1258,7 +1342,7 @@ fn listings_ui(
             let now = chrono::Utc::now();
             ui.spacing_mut().item_spacing.y = 2.;
             let weapon = rows.prices.iter().any(|price| price.dps.is_some());
-            table_header(ui, p, sort, weapon);
+            table_header(ui, p, sort, weapon, rows.prices[0].stock.is_some());
             egui::ScrollArea::vertical()
                 .id_salt(("listings", &rows.id))
                 .min_scrolled_height(28.)
@@ -1274,12 +1358,16 @@ fn listings_ui(
     }
 }
 
-fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort, weapon: bool) {
+fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort, weapon: bool, bulk: bool) {
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
     ui.painter().rect_filled(header, 5., p.edge);
-    let [price, level, quality, dps, account, time] = columns(header, weapon);
-    table_text(ui, level, "iLvl", Align::Center, TEXT);
-    table_text(ui, quality, "Кач.", Align::Center, TEXT);
+    let [price, level, quality, dps, account, time] = columns(header, weapon, bulk);
+    if bulk {
+        table_text(ui, level.union(quality), "Запас", Align::Center, TEXT);
+    } else {
+        table_text(ui, level, "iLvl", Align::Center, TEXT);
+        table_text(ui, quality, "Кач.", Align::Center, TEXT);
+    }
     if weapon {
         table_text(ui, dps, "DPS", Align::Center, TEXT);
     }
@@ -1348,7 +1436,7 @@ fn offer_row(
             p.bg
         },
     );
-    let [cost, level, quality, dps, account, time] = columns(row, weapon);
+    let [cost, level, quality, dps, account, time] = columns(row, weapon, price.stock.is_some());
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(cost)
@@ -1358,24 +1446,34 @@ fn offer_row(
             icons.price(ui, price, p.accent);
         },
     );
-    table_text(
-        ui,
-        level,
-        &price.level.map_or("—".into(), |v| v.to_string()),
-        Align::Center,
-        if price.corrupted {
-            filters::CORRUPTED
-        } else {
-            TEXT
-        },
-    );
-    table_text(
-        ui,
-        quality,
-        &price.quality.map_or("—".into(), |v| format!("{v}%")),
-        Align::Center,
-        TEXT,
-    );
+    if let Some(stock) = price.stock {
+        table_text(
+            ui,
+            level.union(quality),
+            &stock.to_string(),
+            Align::Center,
+            TEXT,
+        );
+    } else {
+        table_text(
+            ui,
+            level,
+            &price.level.map_or("—".into(), |v| v.to_string()),
+            Align::Center,
+            if price.corrupted {
+                filters::CORRUPTED
+            } else {
+                TEXT
+            },
+        );
+        table_text(
+            ui,
+            quality,
+            &price.quality.map_or("—".into(), |v| format!("{v}%")),
+            Align::Center,
+            TEXT,
+        );
+    }
     if weapon {
         table_text(
             ui,
@@ -1387,9 +1485,12 @@ fn offer_row(
     }
     let details = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing.y = 1.;
-        for line in price.description.lines() {
-            if line.ends_with(" (Fractured)") {
-                ui.colored_label(GOLD, line);
+        for (line, source) in &price.description {
+            if let Some(source) = source {
+                ui.colored_label(
+                    filters::source_color(*source),
+                    format!("{line} ({})", source.name()),
+                );
             } else {
                 ui.label(line);
             }

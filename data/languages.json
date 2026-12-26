@@ -36,6 +36,8 @@
     "prefix": "Prefix Modifier",
     "suffix": "Suffix Modifier",
     "fractured": "Fractured",
+    "desecrated": "Desecrated",
+    "crafted": "Crafted",
     "implicit": "Implicit Modifier",
     "unidentified": "Unidentified"
   },
@@ -76,6 +78,8 @@
     "prefix": "Präfix-Modifikator",
     "suffix": "Suffix-Modifikator",
     "fractured": "Brüchig",
+    "desecrated": "Entweiht",
+    "crafted": "Angefertigt",
     "implicit": "Impliziter Modifikator",
     "unidentified": "Nicht identifiziert"
   },
@@ -116,6 +120,8 @@
     "prefix": "Mod. de prefijo",
     "suffix": "Mod. de sufijo",
     "fractured": "fracturado",
+    "desecrated": "profanado",
+    "crafted": "de fabricación",
     "implicit": "Mod. implícito",
     "unidentified": "Sin identificar"
   },
@@ -156,6 +162,8 @@
     "prefix": "Préfixe :",
     "suffix": "Suffixe :",
     "fractured": "Fissuré",
+    "desecrated": "Profané",
+    "crafted": "Artisanat",
     "implicit": "Modificateur Implicite",
     "unidentified": "Non identifié"
   },
@@ -196,6 +204,8 @@
     "prefix": "プレフィックスモッド",
     "suffix": "サフィックスモッド",
     "fractured": "フラクチャー",
+    "desecrated": "冒涜",
+    "crafted": "クラフト",
     "implicit": "暗黙モッド",
     "unidentified": "未鑑定"
   },
@@ -236,6 +246,8 @@
     "prefix": "접두어 속성 부여",
     "suffix": "접미어 속성 부여",
     "fractured": "분열된",
+    "desecrated": "훼손된",
+    "crafted": "제작된",
     "implicit": "고정 속성 부여",
     "unidentified": "미확인"
   },
@@ -276,6 +288,8 @@
     "prefix": "Modificador de Prefixo",
     "suffix": "Modificador de Sufixo",
     "fractured": "Rompido:",
+    "desecrated": "Profanado:",
+    "crafted": "Criou",
     "implicit": "Modificador Implícito",
     "unidentified": "Sem Identificação"
   },
@@ -316,6 +330,8 @@
     "prefix": "Префикс",
     "suffix": "Суффикс",
     "fractured": "Расколотое",
+    "desecrated": "Очернённое",
+    "crafted": "Ремесленное",
     "implicit": "Собственное свойство",
     "unidentified": "Неопознано"
   },
@@ -356,6 +372,8 @@
     "prefix": "ม็อดพรีฟิกซ์",
     "suffix": "ม็อดซัฟฟิกซ์",
     "fractured": "แตกร้าว",
+    "desecrated": "สามานย์",
+    "crafted": "ที่ถูกคราฟท์",
     "implicit": "ม็อดแฝง",
     "unidentified": "ยังไม่ได้ตรวจสอบ"
   },
@@ -396,6 +414,8 @@
     "prefix": "前綴",
     "suffix": "後綴",
     "fractured": "已破裂",
+    "desecrated": "已褻瀆",
+    "crafted": "已工藝",
     "implicit": "固定詞綴",
     "unidentified": "未鑑定"
   }

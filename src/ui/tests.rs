@@ -105,14 +105,18 @@ fn divine_display_uses_the_same_rate_as_the_listings() {
 
 // Drive egui directly. No native windows, hooks, Trade requests or clipboard access.
 #[test]
-fn crafting_and_fracture_buttons_change_only_the_intended_filters() {
+fn crafting_and_source_locks_change_only_the_intended_filters() {
     let ctx = egui::Context::default();
     theme::fonts(&ctx);
     Theme::Amethyst.apply(&ctx);
     let p = Theme::Amethyst.palette();
     let mut item = Parser::default()
-        .parse(include_str!("../../examples/vaal-mitts.txt"))
+        .parse(include_str!("../../examples/vaal-mitts-desecrated.txt"))
         .unwrap();
+    // Reproduce the three enabled rows regardless of the installed price data.
+    for (i, stat) in item.stats.iter_mut().enumerate() {
+        stat.selected = matches!(i, 2 | 4 | 5);
+    }
     let mut opts = trade::Filters::default();
     let mut frame = |events| {
         let out = ctx.run(
@@ -143,22 +147,86 @@ fn crafting_and_fracture_buttons_change_only_the_intended_filters() {
         frame(down);
         frame(up).1
     };
-    assert!(
-        out.shapes
-            .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Обычное"))
+    let labels: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(!labels.contains(&"Обычное"));
+    assert!(labels.contains(&"18% increased Rarity of Items found"));
+    assert_eq!(labels.iter().filter(|&&s| s == "Σ").count(), 2);
+    assert_eq!(labels.iter().filter(|&&s| s == "🔓").count(), 4);
+    assert_eq!(
+        original["stats"][0]["filters"][2]["id"],
+        "explicit.stat_3917489142"
     );
-    let strict = click("Обычное", 1);
+    let strict = click("🔓", 3);
     let rows = &strict["stats"][0]["filters"];
     assert_eq!(rows[0]["id"], "explicit.stat_3299347043");
-    assert_eq!(rows[2]["id"], "fractured.stat_681332047");
-    assert_eq!(rows[2]["value"]["min"], 13.);
-    assert_eq!(click("Fractured", 0), original);
+    assert_eq!(rows[1]["id"], "explicit.stat_1671376347");
+    assert_eq!(rows[2]["id"], "desecrated.stat_3917489142");
+    assert_eq!(rows[2]["value"]["min"], 18.);
+    let both = click("🔓", 2);
+    assert_eq!(
+        both["stats"][0]["filters"][1]["id"],
+        "fractured.stat_1671376347"
+    );
+    assert_eq!(
+        both["stats"][0]["filters"][2]["id"],
+        "desecrated.stat_3917489142"
+    );
+    assert_eq!(click("🔒", 0), strict);
+    assert_eq!(click("🔒", 0), original);
+    let dex = click("+22 to Dexterity", 0);
+    assert_eq!(
+        dex["stats"][0]["filters"][1]["id"],
+        "explicit.stat_3261801346"
+    );
+    let total = click("+22 total to Attributes", 0);
+    let mut expected = original.clone();
+    expected["stats"][0]["filters"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id":"pseudo.pseudo_total_attributes","value":{"min":22.},"disabled":false
+        }));
+    assert_eq!(total, expected);
+    assert_eq!(click("+22 to Dexterity", 0), dex);
+    assert_eq!(click("+22 total to Attributes", 0), total);
+    let locked_dex = click("🔓", 1);
+    assert_eq!(
+        locked_dex["stats"][0]["filters"][1]["id"],
+        "fractured.stat_3261801346"
+    );
+    assert_eq!(
+        locked_dex["stats"][0]["filters"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(click("+22 total to Attributes", 0), total);
+    let totals = click("+34% total Elemental Resistance", 0);
+    let filters = expected["stats"][0]["filters"].as_array_mut().unwrap();
+    filters.remove(1);
+    filters.push(serde_json::json!({
+        "id":"pseudo.pseudo_total_elemental_resistance","value":{"min":34.},"disabled":false
+    }));
+    assert_eq!(totals, expected);
+    assert_eq!(click("+34% to Lightning Resistance", 0), total);
+    assert_eq!(click("+34% total Elemental Resistance", 0), totals);
+    let locked_lightning = click("🔓", 1);
+    assert_eq!(
+        locked_lightning["stats"][0]["filters"][1]["id"],
+        "fractured.stat_1671376347"
+    );
+    assert_eq!(click("🔒", 1), total);
     let craft = click("База для крафта", 0);
     assert_eq!(
         craft["filters"]["type_filters"]["filters"]["ilvl"]["min"],
-        80.
+        81.
     );
+    assert_eq!(craft["stats"][0]["filters"].as_array().unwrap().len(), 3);
     assert!(
         craft["stats"][0]["filters"]
             .as_array()
@@ -167,14 +235,21 @@ fn crafting_and_fracture_buttons_change_only_the_intended_filters() {
             .all(|s| s["id"].as_str().unwrap().starts_with("fractured."))
     );
     assert!(click("Не осквернено", 0)["filters"]["misc_filters"].is_null());
-    assert_eq!(click("Быстрая цена", 0), original);
+    let quick = click("Быстрая цена", 0);
+    assert!(
+        quick["stats"][0]["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"].as_str().unwrap().starts_with("explicit."))
+    );
     assert!(
         click("Снять все", 0)["stats"][0]["filters"]
             .as_array()
             .unwrap()
             .is_empty()
     );
-    assert_eq!(click("Авто", 0), original);
+    assert_eq!(click("Авто", 0), quick);
 }
 
 #[test]
@@ -216,7 +291,14 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
                 });
                 ui.scope(|ui| filters::properties(ui, &mut item, p));
                 filters::modes(ui, &mut item, &mut filters, p);
-                listings_ui(ui, p, &state, &mut icons, &mut sort, &mut filters.listed);
+                listings_ui(
+                    ui,
+                    p,
+                    &state,
+                    &mut icons,
+                    &mut sort,
+                    Some(&mut filters.listed),
+                );
             });
         });
         let query = trade::query(&item, &filters, Currency::default(), TradeMode::default());

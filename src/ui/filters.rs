@@ -1,5 +1,8 @@
 use crate::{
-    item::{EMPTY_PREFIX, EMPTY_SUFFIX, ILVL, Item, Pricing, QUALITY, Stat, TOTAL_RES},
+    item::{
+        EMPTY_PREFIX, EMPTY_SUFFIX, ILVL, Item, ModSource, Pricing, QUALITY, Stat,
+        TOTAL_ATTRIBUTES, TOTAL_RES, total_contribution,
+    },
     theme::{GOLD, MUTED, Palette, TEXT, bold, hint},
     trade::Filters,
 };
@@ -7,6 +10,41 @@ use eframe::egui::{self, Color32, RichText, Ui, vec2};
 
 pub(super) const CORRUPTED: Color32 = Color32::from_rgb(255, 96, 93);
 pub(super) const MOD: Color32 = Color32::from_rgb(168, 176, 255);
+pub(super) const TOTAL_GAP: f32 = 8.;
+
+pub(super) fn source_color(source: ModSource) -> Color32 {
+    match source {
+        ModSource::Fractured => Color32::from_gray(185),
+        ModSource::Desecrated => Color32::from_rgb(119, 224, 143),
+        ModSource::Crafted => Color32::from_rgb(132, 205, 250),
+    }
+}
+
+pub(super) fn source_lock(ui: &mut Ui, stat: &mut Stat, source: ModSource) -> bool {
+    let locked = stat.exact_source;
+    let icon = if locked { "🔒" } else { "🔓" };
+    let button =
+        egui::Button::new(RichText::new(icon).size(14.).color(source_color(source))).frame(locked);
+    let response = ui
+        .add_sized([20., 20.], button)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if locked {
+            format!(
+                "Только {}. Нажмите, чтобы искать по значению без ограничения типа.",
+                source.name()
+            )
+        } else {
+            format!(
+                "Поиск по значению. Нажмите, чтобы требовать именно {}.",
+                source.name()
+            )
+        });
+    if response.clicked() {
+        stat.exact_source = !locked;
+        stat.selected = true;
+    }
+    response.clicked()
+}
 
 pub(super) fn color(rarity: &str) -> Color32 {
     match rarity {
@@ -192,38 +230,63 @@ pub(super) fn properties(ui: &mut Ui, item: &mut Item, p: Palette) -> bool {
     ui.spacing_mut().item_spacing = vec2(4., 2.);
     ui.spacing_mut().button_padding = vec2(3., 0.);
     ui.spacing_mut().interact_size.y = 19.;
-    let mut use_total = false;
+    let mut switch = None;
     let badges = item.stats.iter().any(|s| {
         s.rating
             .is_some_and(|r| r.badge != crate::item::Badge::None)
     });
+    let mut draw = |ui: &mut Ui, stat: &mut Stat, components: &[Stat]| {
+        let edited = ui
+            .push_id(egui::Id::new(&stat.id), |ui| {
+                super::stat_row(ui, stat, p, badges, components)
+            })
+            .inner;
+        if edited && stat.selected {
+            switch = match stat.id.as_str() {
+                TOTAL_ATTRIBUTES => Some((TOTAL_ATTRIBUTES, true)),
+                TOTAL_RES => Some((TOTAL_RES, true)),
+                id => total_contribution(id).map(|(group, _)| (group, false)),
+            };
+        }
+        changed |= edited;
+    };
+    let after_mods =
+        |s: &Stat| s.is_total() || matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX);
     for stat in item
         .details
         .iter_mut()
-        .filter(|s| !matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX))
+        .filter(|s| !after_mods(s))
         .chain(&mut item.stats)
     {
-        let edited = ui
-            .push_id(egui::Id::new(&stat.id), |ui| {
-                super::stat_row(ui, stat, p, badges)
-            })
-            .inner;
-        use_total |= edited && stat.id == TOTAL_RES && stat.selected;
-        changed |= edited;
+        draw(ui, stat, &[]);
     }
     for stat in item
         .details
         .iter_mut()
         .filter(|s| matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX))
     {
-        changed |= ui
-            .push_id(egui::Id::new(&stat.id), |ui| {
-                super::stat_row(ui, stat, p, false)
-            })
-            .inner;
+        draw(ui, stat, &[]);
     }
-    if use_total {
-        item.use_total_resistance();
+    let mut totals = item.details.iter_mut().filter(|s| s.is_total()).peekable();
+    if totals.peek().is_some() {
+        let (gap, _) = ui.allocate_exact_size(
+            vec2(
+                ui.available_width(),
+                TOTAL_GAP - ui.spacing().item_spacing.y,
+            ),
+            egui::Sense::hover(),
+        );
+        ui.painter().hline(
+            gap.x_range(),
+            gap.center().y,
+            (1., p.accent.gamma_multiply(0.55)),
+        );
+        for stat in totals {
+            draw(ui, stat, &item.stats);
+        }
+    }
+    if let Some((group, enabled)) = switch {
+        item.select_total(group, enabled);
     }
     if !item.unmatched.is_empty() {
         ui.label(hint(format!("Вне фильтров: {}", item.unmatched.len())))
@@ -238,6 +301,33 @@ pub(super) fn modes(
     filters: &mut Filters,
     p: Palette,
 ) -> (bool, bool) {
+    if item.exchange_id().is_some() {
+        let previous = filters.regular_search;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            for (regular, name, tip) in [
+                (
+                    false,
+                    "Bulk Exchange",
+                    "Обмен у продавцов в сети. Цена за одну штуку.",
+                ),
+                (
+                    true,
+                    "Item Search",
+                    "Обычный поиск предметов с выбором способа покупки.",
+                ),
+            ] {
+                if chip(ui, p, name, width, filters.regular_search == regular)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    filters.regular_search = regular;
+                }
+            }
+        });
+        let changed = previous != filters.regular_search;
+        return (changed, changed);
+    }
     let mut run = false;
     let mut reset = false;
     ui.horizontal(|ui| {
@@ -254,7 +344,7 @@ pub(super) fn modes(
                 (
                     Pricing::Quick,
                     "Быстрая цена",
-                    "До трёх важных свойств, без требования Fractured",
+                    "До трёх важных свойств по значению, независимо от типа модификатора",
                 ),
             ] {
                 if chip(ui, p, name, width, item.pricing == mode)

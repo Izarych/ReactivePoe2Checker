@@ -1,5 +1,8 @@
-//! One explicit search fetches at most one page of ten listings.
-use crate::scout::{RateCache, Rates};
+//! Item searches fetch one page of ten. Bulk Exchange includes offers in its response.
+use crate::{
+    item::ModSource,
+    scout::{RateCache, Rates},
+};
 use chrono::{DateTime, Utc};
 use eframe::egui;
 use regex::Regex;
@@ -52,7 +55,7 @@ struct Account {
     name: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, Default)]
 pub struct Price {
     pub amount: f64,
     pub currency: String,
@@ -63,6 +66,8 @@ pub struct Price {
     #[serde(skip)]
     pub account: Option<String>,
     #[serde(skip)]
+    pub stock: Option<u64>,
+    #[serde(skip)]
     pub level: Option<u64>,
     #[serde(skip)]
     pub quality: Option<i16>,
@@ -71,18 +76,18 @@ pub struct Price {
     #[serde(skip)]
     pub corrupted: bool,
     #[serde(skip)]
-    pub description: String,
+    pub description: Vec<(String, Option<ModSource>)>,
 }
 
 // Trade uses both plain text and inline links like [Evasion|Evasion Rating].
-fn description(item: &Value) -> String {
+fn description(item: &Value) -> Vec<(String, Option<ModSource>)> {
     static LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[(?:[^\[\]|]*\|)?([^\[\]]+)\]").unwrap());
-    let mut lines = String::new();
+    let mut lines = Vec::new();
+    let clean = |text: &str| LINK.replace_all(text, "$1").into_owned();
     for field in ["name", "baseType"] {
         if let Some(text) = item[field].as_str().filter(|s| !s.is_empty()) {
-            lines.push_str(text);
-            lines.push('\n');
+            lines.push((clean(text), None));
         }
     }
     for key in [
@@ -91,24 +96,28 @@ fn description(item: &Value) -> String {
         "explicitMods",
         "craftedMods",
         "fracturedMods",
+        "desecratedMods",
     ] {
         if let Some(mods) = item[key].as_array() {
             for m in mods {
                 if let Some(text) = m.as_str().or_else(|| m["description"].as_str()) {
-                    lines.push_str(text);
-                    // Trade also returns fractured rolls inside explicitMods.
-                    if key == "fracturedMods"
-                        || m["domain"] == "fractured"
-                        || m["flags"]["fractured"] == true
-                    {
-                        lines.push_str(" (Fractured)");
-                    }
-                    lines.push('\n');
+                    // Trade can return special rolls inside explicitMods.
+                    let source = m["domain"]
+                        .as_str()
+                        .and_then(ModSource::from_domain)
+                        .or_else(|| key.strip_suffix("Mods").and_then(ModSource::from_domain))
+                        .or_else(|| {
+                            ["fractured", "desecrated", "crafted"]
+                                .into_iter()
+                                .find(|&domain| m["flags"][domain] == true)
+                                .and_then(ModSource::from_domain)
+                        });
+                    lines.push((clean(text), source));
                 }
             }
         }
     }
-    LINK.replace_all(lines.trim_end(), "$1").into_owned()
+    lines
 }
 
 fn quality(item: &Value) -> Option<i16> {
@@ -203,25 +212,38 @@ impl Page {
                 Some(price)
             })
             .collect();
-        let newest = |a: &Price, b: &Price| b.indexed.cmp(&a.indexed);
-        if sort == Sort::Newest {
-            prices.sort_by(newest);
-        } else if prices.iter().all(|p| p.exalted.is_some()) {
-            prices.sort_by(|a, b| {
-                a.exalted
-                    .unwrap()
-                    .total_cmp(&b.exalted.unwrap())
-                    .then_with(|| newest(a, b))
-            });
-        } else if prices
-            .windows(2)
-            .all(|pair| pair[0].currency == pair[1].currency)
-        {
-            prices.sort_by(|a, b| a.amount.total_cmp(&b.amount).then_with(|| newest(a, b)));
-        }
-        // For mixed currencies with missing quotes, keep Trade's price order.
+        sort_prices(&mut prices, sort);
         prices
     }
+}
+
+fn sort_prices(prices: &mut [Price], sort: Sort) {
+    let newest = |a: &Price, b: &Price| b.indexed.cmp(&a.indexed);
+    if sort == Sort::Newest {
+        prices.sort_by(newest);
+    } else if prices.iter().all(|p| p.exalted.is_some()) {
+        prices.sort_by(|a, b| {
+            a.exalted
+                .unwrap()
+                .total_cmp(&b.exalted.unwrap())
+                .then_with(|| newest(a, b))
+        });
+    } else if prices
+        .windows(2)
+        .all(|pair| pair[0].currency == pair[1].currency)
+    {
+        prices.sort_by(|a, b| a.amount.total_cmp(&b.amount).then_with(|| newest(a, b)));
+    } else if prices.first().is_some_and(|p| p.stock.is_some()) {
+        // Exchange returns an unordered object. Without rates, group offers by
+        // payment currency so the cheapest offers in each group remain visible.
+        prices.sort_by(|a, b| {
+            a.currency
+                .cmp(&b.currency)
+                .then_with(|| a.amount.total_cmp(&b.amount))
+                .then_with(|| newest(a, b))
+        });
+    }
+    // Ordinary mixed listings without rates retain Trade's price order.
 }
 
 fn corrupted(item: &Value) -> bool {
@@ -263,6 +285,10 @@ pub struct Results {
 }
 
 impl Results {
+    pub fn sort(&mut self, sort: Sort) {
+        sort_prices(&mut self.prices, sort);
+    }
+
     // A native Divine quote stays in Divine, even when Scout is unavailable.
     pub fn native_divine(&self, minimum: bool) -> Option<f64> {
         if !self.prices.iter().all(|p| p.currency == "divine") {
@@ -456,10 +482,18 @@ fn fetch(
     rates: &mut RateCache,
 ) -> Result<Results, String> {
     let mut url = Url::parse(API).unwrap();
-    url.path_segments_mut()
-        .unwrap()
-        .pop_if_empty()
-        .extend(["search", "poe2", &request.league]);
+    url.path_segments_mut().unwrap().pop_if_empty().extend([
+        crate::trade::endpoint(&request.filters),
+        "poe2",
+        &request.league,
+    ]);
+    if request.filters["want"].is_array() {
+        let body = json!({"exchange":request.filters, "sort":{"have":"asc"}, "engine":"new"});
+        let page: Value = checked(client.post(url).json(&body).send(), next)?
+            .json()
+            .map_err(|_| "Trade не вернул результаты обмена")?;
+        return exchange_results(&page, request, rates.get(client, &request.league));
+    }
     // Let Trade select the right ten matches before ordering the fetched rows.
     let body = json!({"query":request.filters, "sort":request.sort.trade()});
     let found: Matches = checked(client.post(url).json(&body).send(), next)?
@@ -493,24 +527,186 @@ fn fetch(
     Ok(rows)
 }
 
+fn exchange_results(page: &Value, request: &Request, rates: &Rates) -> Result<Results, String> {
+    let invalid = "Не удалось получить предложения обмена";
+    let want = request.filters["want"][0].as_str().ok_or(invalid)?;
+    let have = request.filters["have"].as_array().ok_or(invalid)?;
+    let minimum = request.filters["minimum"].as_u64().unwrap_or(1);
+    let mut rows = Results {
+        id: page["id"].as_str().ok_or(invalid)?.into(),
+        total: page["total"].as_u64().ok_or(invalid)? as usize,
+        prices: vec![],
+        divine_rate: rates.get("divine").copied(),
+    };
+    // Trade returns [] for an empty page, otherwise an object keyed by seller.
+    if rows.total == 0 {
+        return Ok(rows);
+    }
+    for hit in page["result"].as_object().ok_or(invalid)?.values() {
+        let listing = &hit["listing"];
+        let Some(offers) = listing["offers"].as_array() else {
+            continue;
+        };
+        for offer in offers {
+            let item = &offer["item"];
+            let pay = &offer["exchange"];
+            if item["currency"] != want || !have.contains(&pay["currency"]) {
+                continue;
+            }
+            let (Some(currency), Some(cost), Some(lot), Some(stock)) = (
+                pay["currency"].as_str(),
+                pay["amount"].as_f64(),
+                item["amount"].as_f64(),
+                item["stock"].as_u64(),
+            ) else {
+                continue;
+            };
+            if stock < minimum || cost <= 0. || lot <= 0. || lot > stock as f64 {
+                continue;
+            }
+            let amount = cost / lot;
+            if !amount.is_finite() || amount <= 0. {
+                continue;
+            }
+            rows.prices.push(Price {
+                currency: currency.into(),
+                amount,
+                stock: Some(stock),
+                indexed: listing["indexed"]
+                    .as_str()
+                    .and_then(|date| date.parse().ok()),
+                account: listing["account"]["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+                exalted: rates
+                    .get(currency)
+                    .map(|rate| rate * amount)
+                    .filter(|v| v.is_finite()),
+                description: vec![(format!("{lot} шт. за {cost} {currency}"), None)],
+                ..Default::default()
+            });
+        }
+    }
+    rows.sort(request.sort);
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn ferocity_request() -> Request {
+        let item = crate::item::Parser::default()
+            .parse(include_str!("../examples/potent-liquid-ferocity.txt"))
+            .unwrap();
+        Request {
+            league: "Conquerors of Wraeclast".into(),
+            filters: crate::trade::query(
+                &item,
+                &Default::default(),
+                Default::default(),
+                Default::default(),
+            ),
+            sort: Sort::Cheapest,
+        }
+    }
+
     #[test]
-    fn offer_description_marks_fractures_even_in_ordinary_searches() {
+    fn exchange_unit_price_stock_sort_and_empty_page() {
+        let mut req = ferocity_request();
+        let rates = Rates::from([("divine".into(), 300.), ("exalted".into(), 1.)]);
+        let offer = |currency, cost, lot, stock| {
+            json!({
+                "exchange":{"currency":currency,"amount":cost},
+                "item":{"currency":"potent-liquid-ferocity","amount":lot,"stock":stock}
+            })
+        };
+        let page = json!({"id":"query","total":2,"result":{
+            "a":{"listing":{"indexed":"2026-12-26T14:00:00Z","account":{"name":"A#1234"},
+                "offers":[offer("divine", 3, 2, 8),offer("divine",1,0,10),offer("chaos",1,2,2)]}},
+            "b":{"listing":{"indexed":"2026-12-26T10:00:00Z","account":{"name":"B#1234"},
+                "offers":[offer("exalted", 400, 1, 1)]}}
+        }});
+        let mut rows = exchange_results(&page, &req, &rates).unwrap();
+        assert_eq!(rows.prices.len(), 2);
+        assert_eq!(rows.prices[0].account.as_deref(), Some("B#1234"));
+        rows.sort(Sort::Newest);
+        assert_eq!(rows.prices[0].amount, 1.5);
+        assert_eq!(rows.prices[0].stock, Some(8));
+        assert_eq!(rows.prices[0].exalted, Some(450.));
+        let mut fractional = page.clone();
+        fractional["result"]["a"]["listing"]["offers"][0] = offer("divine", 1, 240, 600);
+        let bulk = exchange_results(&fractional, &req, &rates).unwrap();
+        assert_eq!(bulk.prices[0].amount, 1. / 240.);
+        assert_eq!(crate::theme::amount(bulk.prices[0].amount), "0.004167");
+        req.filters["minimum"] = json!(2);
+        assert_eq!(
+            exchange_results(&page, &req, &rates).unwrap().prices.len(),
+            1
+        );
+        let empty = json!({"id":"query","total":0,"result":[]});
+        assert!(
+            exchange_results(&empty, &req, &rates)
+                .unwrap()
+                .prices
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "one real Bulk Exchange request for Potent Liquid Ferocity"]
+    fn live_trade_search_exchange() {
+        let req = ferocity_request();
+        let rows = fetch(
+            &crate::scout::client().unwrap(),
+            &req,
+            &mut Instant::now(),
+            &mut RateCache::default(),
+        )
+        .unwrap();
+        println!("{} sellers, {} offers", rows.total, rows.prices.len());
+        assert!(rows.total == 0 || !rows.prices.is_empty());
+        assert!(rows.prices.iter().all(|p| p.stock.is_some_and(|s| s > 0)
+            && p.amount > 0.
+            && matches!(p.currency.as_str(), "divine" | "exalted")));
+    }
+
+    #[test]
+    fn offer_description_keeps_sources_even_in_ordinary_searches() {
         let text = description(&json!({
             "baseType":"Vaal Mitts",
             "explicitMods":[
                 {"description":"+90 to maximum Life","domain":"fractured"},
                 {"description":"13% increased [Attack] Speed","flags":{"fractured":true}},
+                {"description":"18% increased [ItemRarity|Rarity of Items] found","domain":"desecrated"},
+                {"description":"+31 to [Strength]","flags":{"desecrated":true}},
                 {"description":"+10 to [Dexterity]"}
             ],
+            "craftedMods":["+21% to [Resistances|Fire Resistance]"],
             "fracturedMods":["Gain 47 Life per enemy killed"]
         }));
         assert_eq!(
             text,
-            "Vaal Mitts\n+90 to maximum Life (Fractured)\n13% increased Attack Speed (Fractured)\n+10 to Dexterity\nGain 47 Life per enemy killed (Fractured)"
+            [
+                ("Vaal Mitts".into(), None),
+                ("+90 to maximum Life".into(), Some(ModSource::Fractured)),
+                (
+                    "13% increased Attack Speed".into(),
+                    Some(ModSource::Fractured)
+                ),
+                (
+                    "18% increased Rarity of Items found".into(),
+                    Some(ModSource::Desecrated)
+                ),
+                ("+31 to Strength".into(), Some(ModSource::Desecrated)),
+                ("+10 to Dexterity".into(), None),
+                ("+21% to Fire Resistance".into(), Some(ModSource::Crafted)),
+                (
+                    "Gain 47 Life per enemy killed".into(),
+                    Some(ModSource::Fractured)
+                ),
+            ]
         );
     }
 
@@ -577,7 +773,13 @@ mod tests {
         assert_eq!(rows[1].quality, Some(18));
         assert_eq!(
             rows[1].description,
-            "Cataclysm Talons\nHardened Bracers\n+15% to Cold Resistance\n+35 to Dexterity"
+            [
+                "Cataclysm Talons",
+                "Hardened Bracers",
+                "+15% to Cold Resistance",
+                "+35 to Dexterity"
+            ]
+            .map(|s| (s.to_string(), None))
         );
         assert!(rows[2].account.is_none());
         assert!(rows[2].quality.is_none());
