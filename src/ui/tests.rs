@@ -105,6 +105,141 @@ fn divine_display_uses_the_same_rate_as_the_listings() {
 
 // Drive egui directly. No native windows, hooks, Trade requests or clipboard access.
 #[test]
+fn base_parameters_are_separate_from_modifiers_and_editable() {
+    let ctx = egui::Context::default();
+    theme::fonts(&ctx);
+    Theme::Amethyst.apply(&ctx);
+    let mut item = Parser::default()
+        .parse(include_str!("../../examples/chronal-sceptre.txt"))
+        .unwrap();
+    let mut sections = filters::Sections::default();
+    let mut frame = |events| {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(450., 684.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(418.);
+                    filters::properties(ui, &mut item, Theme::Amethyst.palette(), &mut sections);
+                });
+            },
+        );
+        let query = trade::query(
+            &item,
+            &trade::Filters::default(),
+            Currency::default(),
+            TradeMode::default(),
+        );
+        (out, query)
+    };
+    let (out, original) = frame(vec![]);
+    let y = |label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos.y),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing label: {label}"))
+    };
+    assert!(y("Параметры базы") < y("iLvl ≥82"));
+    assert_eq!(y("iLvl ≥82"), y("Кач. 0%"));
+    assert_eq!(y("Гнёзда ≥2"), y("Spirit ≥137"));
+    assert!(y("Spirit ≥137") < y("Модификаторы"));
+    assert!(y("Модификаторы") < y("37% increased Spirit"));
+    let [down, up] = click_events(&out, "Параметры базы", Primary, 0);
+    frame(down);
+    assert_eq!(frame(up).1, original);
+    let (folded, query) = frame(vec![]);
+    assert_eq!(query, original);
+    assert!(
+        !folded
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Spirit ≥137"))
+    );
+    assert!(
+        folded
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "4/6"))
+    );
+    let mut click = |label, button| {
+        frame(vec![]);
+        let [down, up] = click_events(&frame(vec![]).0, label, button, 0);
+        frame(down);
+        frame(up).1
+    };
+    assert_eq!(click("Параметры базы", Primary), original);
+    let off = click("Spirit ≥137", Primary);
+    assert!(off["filters"]["equipment_filters"]["filters"]["spirit"].is_null());
+    assert_eq!(off["stats"], original["stats"]);
+    assert_eq!(click("Spirit 137", Primary), original);
+    click("Spirit ≥137", Secondary);
+    let exact = click("Задать", Primary);
+    assert_eq!(
+        exact["filters"]["equipment_filters"]["filters"]["spirit"],
+        serde_json::json!({"min":137., "max":137.})
+    );
+    click("Готово", Primary);
+    let both = click("37% increased Spirit", Primary);
+    assert_eq!(both["filters"], exact["filters"]);
+    assert_eq!(both["stats"][0]["filters"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn identical_stat_types_keep_their_own_sections() {
+    let ctx = egui::Context::default();
+    theme::fonts(&ctx);
+    let mut item = Parser::default()
+        .parse(
+            "Rarity: Rare\nGold Ring\n--------\n+5% to all Elemental Resistances (implicit)\n\
+         +34% to Lightning Resistance\n+12% to Lightning Resistance (rune)",
+        )
+        .unwrap();
+    let out = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            filters::properties(
+                ui,
+                &mut item,
+                Theme::Jade.palette(),
+                &mut filters::Sections::default(),
+            );
+        });
+    });
+    let labels: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    let mut iter = labels.iter();
+    for label in [
+        "Встроенные свойства",
+        "+5% to all Elemental Resistances",
+        "Руны и чары",
+        "+12% to Lightning Resistance (rune)",
+        "Модификаторы",
+        "+34% to Lightning Resistance",
+        "Суммы",
+        "Σ",
+    ] {
+        assert!(
+            iter.any(|s| *s == label),
+            "Missing or misplaced {label}: {labels:?}"
+        );
+    }
+}
+
+#[test]
 fn crafting_and_source_locks_change_only_the_intended_filters() {
     let ctx = egui::Context::default();
     theme::fonts(&ctx);
@@ -118,6 +253,7 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
         stat.selected = matches!(i, 2 | 4 | 5);
     }
     let mut opts = trade::Filters::default();
+    let mut sections = filters::Sections::default();
     let mut frame = |events| {
         let out = ctx.run(
             RawInput {
@@ -131,7 +267,7 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.scope(|ui| filters::item(ui, &mut item, &mut opts, p));
-                    ui.scope(|ui| filters::properties(ui, &mut item, p));
+                    ui.scope(|ui| filters::properties(ui, &mut item, p, &mut sections));
                     filters::modes(ui, &mut item, &mut opts, p);
                 });
             },
@@ -223,6 +359,10 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
     assert_eq!(click("🔒", 1), total);
     let craft = click("База для крафта", 0);
     assert_eq!(
+        craft["filters"]["equipment_filters"]["filters"]["rune_sockets"]["min"],
+        2.
+    );
+    assert_eq!(
         craft["filters"]["type_filters"]["filters"]["ilvl"]["min"],
         81.
     );
@@ -262,6 +402,7 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
         .parse(include_str!("../../examples/talons.txt"))
         .unwrap();
     let mut filters = trade::Filters::default();
+    let mut sections = filters::Sections::default();
     let mut sort = Sort::default();
     let mut icons = None;
     let mut price = one_divine();
@@ -289,7 +430,7 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
                     }
                     filters::item(ui, &mut item, &mut filters, p);
                 });
-                ui.scope(|ui| filters::properties(ui, &mut item, p));
+                ui.scope(|ui| filters::properties(ui, &mut item, p, &mut sections));
                 filters::modes(ui, &mut item, &mut filters, p);
                 listings_ui(
                     ui,

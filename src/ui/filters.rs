@@ -1,6 +1,6 @@
 use crate::{
     item::{
-        EMPTY_PREFIX, EMPTY_SUFFIX, ILVL, Item, ModSource, Pricing, QUALITY, Stat,
+        EMPTY_PREFIX, EMPTY_SUFFIX, ILVL, Item, ModSource, Pricing, QUALITY, SOCKETS, SPIRIT, Stat,
         TOTAL_ATTRIBUTES, TOTAL_RES, total_contribution,
     },
     theme::{GOLD, MUTED, Palette, TEXT, bold, hint},
@@ -10,7 +10,6 @@ use eframe::egui::{self, Color32, RichText, Ui, vec2};
 
 pub(super) const CORRUPTED: Color32 = Color32::from_rgb(255, 96, 93);
 pub(super) const MOD: Color32 = Color32::from_rgb(168, 176, 255);
-pub(super) const TOTAL_GAP: f32 = 8.;
 
 pub(super) fn source_color(source: ModSource) -> Color32 {
     match source {
@@ -83,53 +82,118 @@ fn step(stat: &mut Stat, delta: f64) {
     stat.selected = true;
 }
 
-pub(super) fn value_label(stat: &Stat) -> String {
+fn value_label(stat: &Stat) -> String {
+    if !stat.selected {
+        return stat.value.unwrap_or_default().to_string();
+    }
     match (stat.min, stat.max) {
-        (Some(0.), Some(0.)) if stat.id == QUALITY && !stat.selected => "0".into(),
         (Some(a), Some(b)) if a == b => format!("={a}"),
         (Some(a), Some(b)) => format!("{a}–{b}"),
         (None, Some(b)) => format!("≤{b}"),
-        (Some(a), _) if stat.selected => format!("≥{a}"),
-        (Some(a), _) => a.to_string(),
+        (Some(a), _) => format!("≥{a}"),
         _ => String::new(),
     }
 }
 
-pub(super) fn stepper(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
-    let quality = stat.id == QUALITY;
-    let (name, suffix, width, button_width, tip) = if quality {
-        ("Кач.", "%", 88., 20., "минимальное качество")
-    } else {
-        ("iLvl", "", 88., 20., "минимальный iLvl")
+fn base_label(stat: &Stat) -> String {
+    let value = value_label(stat);
+    let name = match stat.id.as_str() {
+        ILVL => "iLvl",
+        QUALITY => return format!("Кач. {value}%"),
+        "req_filters.lvl" => "Треб. ур.",
+        SOCKETS => "Гнёзда",
+        SPIRIT => "Spirit",
+        "equipment_filters.ar" => "Броня",
+        "equipment_filters.ev" => "Уклонение",
+        "equipment_filters.es" => "Энерг. щит",
+        "equipment_filters.dps" => "DPS",
+        "equipment_filters.pdps" => "Физ. DPS",
+        "equipment_filters.edps" => "Стих. DPS",
+        "equipment_filters.crit" => return format!("Крит. {value}%"),
+        "equipment_filters.aps" => "Атак/с",
+        "map_filters.map_tier" => "Тир карты",
+        "misc_filters.gem_level" => "Ур. камня",
+        EMPTY_PREFIX => "Своб. префиксы",
+        EMPTY_SUFFIX => "Своб. суффиксы",
+        _ => {
+            return stat
+                .label
+                .replacen(&stat.value.unwrap_or_default().to_string(), &value, 1);
+        }
     };
+    format!("{name} {value}")
+}
+
+fn base_control(ui: &mut Ui, stat: &mut Stat, p: Palette, width: f32) -> bool {
+    let stepper = matches!(stat.id.as_str(), ILVL | QUALITY);
     let mut changed = false;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.;
-        if chip(ui, p, "−", button_width, false)
-            .on_hover_text(format!("Уменьшить {tip}"))
-            .clicked()
-        {
-            step(stat, -1.);
-            changed = true;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.), egui::Sense::hover());
+    let (fill, edge, text) = if stat.selected {
+        (p.active, p.accent.gamma_multiply(0.7), TEXT)
+    } else {
+        (p.card, p.edge, Color32::from_rgb(205, 209, 224))
+    };
+    ui.painter()
+        .rect(rect, 5., fill, (1., edge), egui::StrokeKind::Inside);
+    if stat.selected {
+        let bar = egui::Rect::from_center_size(rect.left_center() + vec2(3., 0.), vec2(3., 16.));
+        ui.painter().rect_filled(bar, 2., p.accent);
+    }
+    let mut button = |rect, label: &str, color| {
+        let response = ui.place(
+            rect,
+            egui::Button::new(bold(label, 13., color))
+                .frame(false)
+                .truncate(),
+        );
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect.shrink(1.), 4., Color32::from_white_alpha(14));
         }
-        let label = format!("{name} {}{suffix}", value_label(stat));
-        let button = chip(ui, p, &label, width, stat.selected).on_hover_text(format!(
-            "{}\nКлик — включить или снять фильтр\nПравая кнопка — выбрать значение или диапазон",
-            stat.label
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    let middle = if stepper {
+        rect.shrink2(vec2(22., 0.))
+    } else {
+        rect
+    };
+    let response = button(middle, &base_label(stat), text).on_hover_ui(|ui| {
+        ui.label(&stat.label);
+        if stat.id == SPIRIT {
+            ui.label(hint(
+                "Итоговый Spirit на предмете. Процентный модификатор ищется отдельно.",
+            ));
+        }
+        ui.label(hint(
+            "Клик — включить или снять фильтр. ПКМ — задать диапазон.",
         ));
-        if button.clicked() {
-            stat.selected = !stat.selected;
-            changed = true;
-        }
-        changed |= range_menu(&button, stat);
-        if chip(ui, p, "+", button_width, false)
-            .on_hover_text(format!("Увеличить {tip}"))
-            .clicked()
-        {
-            step(stat, 1.);
-            changed = true;
-        }
     });
+    if response.clicked() {
+        stat.selected = !stat.selected;
+        changed = true;
+    }
+    changed |= range_menu(&response, stat);
+    if stepper {
+        for (area, sign, delta, tip) in [
+            (
+                rect.with_max_x(middle.left()),
+                "−",
+                -1.,
+                "Уменьшить минимум",
+            ),
+            (
+                rect.with_min_x(middle.right()),
+                "+",
+                1.,
+                "Увеличить минимум",
+            ),
+        ] {
+            if button(area, sign, MUTED).on_hover_text(tip).clicked() {
+                step(stat, delta);
+                changed = true;
+            }
+        }
+    }
     changed
 }
 
@@ -145,18 +209,29 @@ pub(super) fn heading(ui: &mut Ui, item: &Item, filters: &Filters) -> bool {
             .on_hover_text(&item.original);
         return false;
     }
-    let response = ui
-        .add(
+    let response = if item.pricing == Pricing::Craft && !filters.whole_class {
+        let selection = ui.visuals().selection;
+        ui.spacing_mut().button_padding = vec2(6., 1.);
+        ui.add(
+            egui::Button::new(text)
+                .truncate()
+                .fill(selection.bg_fill)
+                .stroke((1., selection.stroke.color.gamma_multiply(0.65))),
+        )
+    } else {
+        ui.add(
             egui::Label::new(text)
                 .truncate()
                 .sense(egui::Sense::click()),
         )
+    };
+    let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
             ui.label(if filters.whole_class {
                 format!("Искать только {}", item.base)
             } else {
-                "Нажмите для поиска по всему классу".into()
+                "Поиск по точной базе. Нажмите для поиска по всему классу.".into()
             });
             ui.separator();
             ui.label(&item.original);
@@ -178,6 +253,11 @@ pub(super) fn item(ui: &mut Ui, item: &mut Item, filters: &mut Filters, p: Palet
             if matches!(item.rarity.as_str(), "Magic" | "Rare" | "Normal") {
                 ui.label(hint("Редкость"));
                 let current = filters.rarity(item);
+                if item.pricing == Pricing::Craft && current != "Any" {
+                    let inactive = &mut ui.visuals_mut().widgets.inactive;
+                    inactive.weak_bg_fill = p.active;
+                    inactive.bg_stroke.color = p.accent.gamma_multiply(0.65);
+                }
                 let selection = egui::ComboBox::from_id_salt("rarity")
                     .width(95.)
                     .selected_text(bold(current, 14., color(current)))
@@ -225,11 +305,190 @@ pub(super) fn item(ui: &mut Ui, item: &mut Item, filters: &mut Filters, p: Palet
     changed
 }
 
-pub(super) fn properties(ui: &mut Ui, item: &mut Item, p: Palette) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Section {
+    Base,
+    Implicit,
+    Rune,
+    Mods,
+    Totals,
+}
+
+impl Section {
+    fn of(stat: &Stat) -> Self {
+        if stat.is_total() {
+            return Self::Totals;
+        }
+        match stat.id.as_str() {
+            EMPTY_PREFIX | EMPTY_SUFFIX => Self::Base,
+            id if id.contains("_filters.") || stat.is_skill() => Self::Base,
+            id if id.starts_with("implicit.") => Self::Implicit,
+            id if id.starts_with("rune.") || id.starts_with("enchant.") => Self::Rune,
+            _ => Self::Mods,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Base => "Параметры базы",
+            Self::Implicit => "Встроенные свойства",
+            Self::Rune => "Руны и чары",
+            Self::Mods => "Модификаторы",
+            Self::Totals => "Суммы",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sections {
+    folded: std::collections::HashSet<Section>,
+}
+
+impl Sections {
+    fn show<'a>(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        section: Section,
+        rows: impl Iterator<Item = &'a Stat>,
+    ) -> bool {
+        let (active, total) = rows.fold((0, 0), |(active, total), s| {
+            (active + usize::from(s.selected), total + 1)
+        });
+        if total == 0 {
+            return false;
+        }
+        let folded = self.folded.contains(&section);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 20.), egui::Sense::click());
+        let hovered = response.hovered();
+        let tint = if hovered { p.accent } else { MUTED };
+        let center = rect.left_center() + vec2(7., 0.);
+        let arrow = if folded {
+            [(-2., -4.), (2., 0.), (-2., 4.)]
+        } else {
+            [(-4., -2.), (0., 2.), (4., -2.)]
+        };
+        ui.painter().add(egui::Shape::line(
+            arrow
+                .into_iter()
+                .map(|(x, y)| center + vec2(x, y))
+                .collect(),
+            (1.5, tint),
+        ));
+        let title = ui.painter().text(
+            rect.left_center() + vec2(18., 0.),
+            egui::Align2::LEFT_CENTER,
+            section.title(),
+            egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
+            if hovered { p.accent } else { TEXT },
+        );
+        let count = ui.painter().text(
+            title.right_center() + vec2(7., 0.),
+            egui::Align2::LEFT_CENTER,
+            format!("{active}/{total}"),
+            egui::FontId::proportional(12.),
+            if active > 0 { p.accent } else { MUTED },
+        );
+        let end = if folded {
+            rect.right()
+        } else if section != Section::Base {
+            let right = ui.max_rect().right() - 3.;
+            for (name, x) in [("Мин.", right - 79.), ("Макс.", right - 25.)] {
+                ui.painter().text(
+                    egui::pos2(x, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(12.),
+                    MUTED,
+                );
+            }
+            right - 104.
+        } else {
+            ui.painter()
+                .text(
+                    rect.right_center(),
+                    egui::Align2::RIGHT_CENTER,
+                    "ПКМ — диапазон",
+                    egui::FontId::proportional(12.),
+                    MUTED,
+                )
+                .left()
+        };
+        ui.painter().hline(
+            count.right() + 8. ..=end - 8.,
+            rect.center().y,
+            (1., p.edge),
+        );
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "Выбрано {active} из {total}. Нажмите, чтобы {} раздел.",
+                if folded {
+                    "развернуть"
+                } else {
+                    "свернуть"
+                }
+            ))
+            .clicked()
+        {
+            if folded {
+                self.folded.remove(&section);
+            } else {
+                self.folded.insert(section);
+            }
+            ui.ctx().request_repaint();
+        }
+        !folded
+    }
+}
+
+fn base_parameters(ui: &mut Ui, base: &mut [&mut Stat], p: Palette) -> bool {
+    let group = |s: &Stat| match s.id.as_str() {
+        ILVL | QUALITY | "req_filters.lvl" | "map_filters.map_tier" | "misc_filters.gem_level" => 0,
+        "equipment_filters.aps" | "equipment_filters.crit" => 2,
+        EMPTY_PREFIX | EMPTY_SUFFIX => 3,
+        _ if s.is_skill() => 4,
+        _ => 1,
+    };
+    base.sort_by_key(|s| group(s));
     let mut changed = false;
+    for fields in base.chunk_by_mut(|a, b| group(a) == group(b)) {
+        let columns = if fields[0].is_skill() { 1 } else { 3 };
+        for row in fields.chunks_mut(columns) {
+            ui.horizontal(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let width = (ui.available_width() + gap) / row.len() as f32 - gap;
+                for stat in row {
+                    ui.push_id(egui::Id::new(&stat.id), |ui| {
+                        changed |= base_control(ui, stat, p, width);
+                    });
+                }
+            });
+        }
+    }
+    changed
+}
+
+pub(super) fn properties(
+    ui: &mut Ui,
+    item: &mut Item,
+    p: Palette,
+    sections: &mut Sections,
+) -> bool {
     ui.spacing_mut().item_spacing = vec2(4., 2.);
     ui.spacing_mut().button_padding = vec2(3., 0.);
     ui.spacing_mut().interact_size.y = 19.;
+    // Map tiers and gem levels participate in quick pricing like modifiers,
+    // but belong next to the item level in the UI.
+    let mut base: Vec<_> = item
+        .details
+        .iter_mut()
+        .chain(&mut item.stats)
+        .filter(|s| Section::of(s) == Section::Base)
+        .collect();
+    let mut changed = sections.show(ui, p, Section::Base, base.iter().map(|s| &**s))
+        && base_parameters(ui, &mut base, p);
     let mut switch = None;
     let badges = item.stats.iter().any(|s| {
         s.rating
@@ -250,38 +509,21 @@ pub(super) fn properties(ui: &mut Ui, item: &mut Item, p: Palette) -> bool {
         }
         changed |= edited;
     };
-    let after_mods =
-        |s: &Stat| s.is_total() || matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX);
-    for stat in item
-        .details
-        .iter_mut()
-        .filter(|s| !after_mods(s))
-        .chain(&mut item.stats)
-    {
-        draw(ui, stat, &[]);
+    for section in [Section::Implicit, Section::Rune, Section::Mods] {
+        let in_section = |s: &Stat| Section::of(s) == section;
+        if sections.show(ui, p, section, item.stats.iter().filter(|s| in_section(s))) {
+            for stat in item.stats.iter_mut().filter(|s| in_section(s)) {
+                draw(ui, stat, &[]);
+            }
+        }
     }
-    for stat in item
-        .details
-        .iter_mut()
-        .filter(|s| matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX))
-    {
-        draw(ui, stat, &[]);
-    }
-    let mut totals = item.details.iter_mut().filter(|s| s.is_total()).peekable();
-    if totals.peek().is_some() {
-        let (gap, _) = ui.allocate_exact_size(
-            vec2(
-                ui.available_width(),
-                TOTAL_GAP - ui.spacing().item_spacing.y,
-            ),
-            egui::Sense::hover(),
-        );
-        ui.painter().hline(
-            gap.x_range(),
-            gap.center().y,
-            (1., p.accent.gamma_multiply(0.55)),
-        );
-        for stat in totals {
+    if sections.show(
+        ui,
+        p,
+        Section::Totals,
+        item.details.iter().filter(|s| s.is_total()),
+    ) {
+        for stat in item.details.iter_mut().filter(|s| s.is_total()) {
             draw(ui, stat, &item.stats);
         }
     }
@@ -339,7 +581,7 @@ pub(super) fn modes(
                 (
                     Pricing::Craft,
                     "База для крафта",
-                    "База, редкость, минимальный iLvl и закреплённые свойства",
+                    "Точная база, редкость, iLvl, гнёзда, Spirit, уровень встроенного умения и Fractured",
                 ),
                 (
                     Pricing::Quick,
@@ -385,7 +627,9 @@ fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
         ILVL | "req_filters.lvl" => (1.0..=100.0, 0),
         QUALITY => (0.0..=100.0, 0),
         EMPTY_PREFIX | EMPTY_SUFFIX => (0.0..=3.0, 0),
-        "equipment_filters.rune_sockets" => (0.0..=10.0, 0),
+        SOCKETS => (0.0..=10.0, 0),
+        SPIRIT => (0.0..=1e8, 0),
+        _ if stat.is_skill() => (1.0..=100.0, 0),
         _ => (-1e8..=1e8, 2),
     };
     let (field, other, name) = if lower {
@@ -409,11 +653,13 @@ fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
         ui.add_sized(size, edit).changed()
     } else {
         let label = if inline {
-            hint(name)
+            hint("—")
         } else {
             RichText::new("Задать")
         };
-        ui.add_sized(size, egui::Button::new(label)).clicked()
+        ui.add_sized(size, egui::Button::new(label))
+            .on_hover_text(name)
+            .clicked()
     };
     if set {
         if decimals == 0 {

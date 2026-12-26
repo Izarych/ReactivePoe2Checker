@@ -53,7 +53,7 @@ impl Filters {
         // Keep the user's level, socket and defence requirements.
         if matches!(rarity, "Magic" | "Normal") {
             for stat in item.stats.iter_mut().chain(&mut item.details) {
-                if !stat.id.contains("_filters.") {
+                if !stat.id.contains("_filters.") && !stat.is_skill() {
                     stat.selected = false;
                 }
             }
@@ -191,6 +191,84 @@ mod tests {
             Currency::ExaltedDivine,
             TradeMode::InstantBuyout,
         )
+    }
+
+    #[test]
+    fn chronal_sceptre_craft_matches_base_spirit_sockets_and_skill() {
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/chronal-sceptre.txt"))
+            .unwrap();
+        let mut opts = Filters::default();
+        assert_eq!(item.pricing, Pricing::Craft);
+        assert_eq!(item.stats.len(), 4);
+        assert!(item.stats.iter().all(|s| !s.selected));
+        let q = search(&item, &opts);
+        assert_eq!(q["type"], "Chronal Sceptre");
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"],
+            json!({"rarity":{"option":"magic"},"ilvl":{"min":82.}})
+        );
+        assert_eq!(
+            q["filters"]["equipment_filters"]["filters"],
+            json!({"rune_sockets":{"min":2.},"spirit":{"min":137.}})
+        );
+        assert_eq!(
+            q["stats"][0]["filters"],
+            json!([{"id":"skill.transience","value":{"min":19.},"disabled":false}])
+        );
+        assert!(!item.can_relax());
+        let spirit = item
+            .details
+            .iter_mut()
+            .find(|s| s.id == crate::item::SPIRIT)
+            .unwrap();
+        spirit.min = Some(120.);
+        spirit.max = Some(150.);
+        item.details
+            .iter_mut()
+            .find(|s| s.is_skill())
+            .unwrap()
+            .selected = false;
+        let tuned = search(&item, &opts);
+        assert_eq!(
+            tuned["filters"]["equipment_filters"]["filters"]["spirit"],
+            json!({"min":120.,"max":150.})
+        );
+        assert_eq!(tuned["stats"][0]["filters"], json!([]));
+        opts.preset(&mut item, Some(Pricing::Quick));
+        assert!(search(&item, &opts)["filters"]["equipment_filters"].is_null());
+        opts.whole_class = true;
+        opts.set_rarity(&mut item, "Rare");
+        opts.preset(&mut item, Some(Pricing::Craft));
+        assert_eq!(search(&item, &opts), q);
+    }
+
+    #[test]
+    fn localized_sceptre_and_spirit_mod_are_independent() {
+        let mut parser = Parser::default();
+        let item = parser.parse("Редкость: Волшебный\nГремящий скипетр\n--------\nДух: 147\nГнезда: S S\nУровень предмета: 82\nДарует умение: Приспешник скелет-воин 18 уровня").unwrap();
+        let q = search(&item, &Filters::default());
+        assert_eq!(q["type"], "Rattling Sceptre");
+        assert_eq!(
+            q["filters"]["equipment_filters"]["filters"]["spirit"]["min"],
+            147.
+        );
+        assert_eq!(
+            q["stats"][0]["filters"][0]["id"],
+            "skill.summon_skeleton_warrior"
+        );
+        let amulet = parser
+            .parse("Rarity: Magic\nGold Amulet\n--------\nItem Level: 82\n--------\n+37 to Spirit")
+            .unwrap();
+        assert!(amulet.details.iter().all(|s| s.id != crate::item::SPIRIT));
+        let corrupted = parser
+            .parse(&format!(
+                "{}\nCorrupted",
+                include_str!("../examples/chronal-sceptre.txt")
+            ))
+            .unwrap();
+        assert_eq!(corrupted.pricing, Pricing::Quick);
+        assert!(corrupted.details.iter().all(|s| !s.selected));
     }
 
     #[test]

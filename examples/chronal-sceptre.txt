@@ -1,0 +1,21 @@
+Item Class: Sceptres
+Rarity: Magic
+Chancellor's Chronal Sceptre of the Hearth
+--------
+Sceptre
+Spirit: 137 (augmented)
+--------
+Requires: Level 58, 102 Int
+--------
+Sockets: S S
+--------
+Item Level: 82
+--------
+Grants Skill: Level 19 Transience
+--------
+{ Prefix Modifier "Chancellor's" (Tier: 1) }
+37(35-38)% increased Spirit
++42(42-45) to maximum Mana
+{ Suffix Modifier "of the Hearth" (Tier: 1) }
+22(18-22)% increased Mana Regeneration Rate
+15% increased Light Radius

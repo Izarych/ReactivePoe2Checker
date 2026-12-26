@@ -1,6 +1,6 @@
 use crate::{
     config::{Binding, Corner, Currency, Settings, Theme, TradeMode},
-    item::{Badge, ILVL, Item, Parser, Pricing, QUALITY, Stat},
+    item::{Badge, Item, Parser, Pricing, Stat},
     listings::{self, Request, Search, Sort, State},
     market::{Estimate, Market},
     platform::{self, Action, Bindings, Window},
@@ -103,6 +103,7 @@ pub struct Checker {
     currency: Currency,
     trade_mode: TradeMode,
     filters: trade::Filters,
+    sections: filters::Sections,
     error: Option<String>,
     start_hidden: bool,
     choosing_league: bool,
@@ -223,6 +224,7 @@ impl Checker {
             quote: None,
             estimate: None,
             filters: trade::Filters::default(),
+            sections: filters::Sections::default(),
             error,
             start_hidden,
             choosing_league,
@@ -289,6 +291,7 @@ impl Checker {
                 item.select_best();
                 self.item = Some(item);
                 self.filters = trade::Filters::default();
+                self.sections = filters::Sections::default();
                 self.sort = Sort::default();
                 self.currency = self.draft.currency;
                 self.trade_mode = self.draft.trade_mode;
@@ -833,17 +836,11 @@ impl Checker {
         });
         let item = self.item.as_mut().unwrap();
         let mut relax = false;
-        // Keep the search presets and a few listings visible on short screens.
+        let (mode_changed, mut run) = filters::modes(ui, item, &mut self.filters, p);
+        stats_changed |= mode_changed;
+        // Reserve room for search controls and at least two listings at normal height.
         let remaining = ui.available_height();
-        let has_totals = item.details.iter().any(Stat::is_total);
-        let reserved = if remaining < 475. {
-            201.
-        } else if has_totals {
-            226.
-        } else {
-            250.
-        };
-        let visible = ((remaining - reserved + 2.) / 24.).floor().max(3.);
+        let reserved = if remaining < 440. { 170. } else { 192. };
         ui.spacing_mut().scroll = egui::style::ScrollStyle {
             foreground_color: true,
             dormant_handle_opacity: 0.4,
@@ -851,13 +848,11 @@ impl Checker {
         };
         egui::ScrollArea::vertical()
             .id_salt(("stats", &item.original))
-            .max_height(visible * 24. - 2. + if has_totals { filters::TOTAL_GAP } else { 0. })
+            .max_height((remaining - reserved).max(72.))
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                stats_changed |= filters::properties(ui, item, p);
+                stats_changed |= filters::properties(ui, item, p, &mut self.sections);
             });
-        let (mode_changed, mut run) = filters::modes(ui, item, &mut self.filters, p);
-        stats_changed |= mode_changed;
         let exchange = item.exchange_id().filter(|_| !self.filters.regular_search);
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
@@ -1036,9 +1031,6 @@ fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
 fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: &[Stat]) -> bool {
     let mut changed = false;
     let height = 20.;
-    let detail =
-        stat.id.contains("_filters.") || (stat.id.starts_with("pseudo.") && !stat.is_total());
-    let stepper = matches!(stat.id.as_str(), ILVL | QUALITY);
     let source = stat.source();
     let fill = if stat.selected { p.active } else { p.card };
     let color = if let Some(source) = source {
@@ -1047,8 +1039,6 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
         TEXT
     } else if stat.is_total() {
         p.accent
-    } else if detail {
-        Color32::from_rgb(205, 209, 224)
     } else {
         filters::MOD
     };
@@ -1059,13 +1049,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let controls = if stepper {
-                    136.
-                } else if stat.value.is_some() {
-                    108.
-                } else {
-                    0.
-                };
+                let controls = if stat.value.is_some() { 108. } else { 0. };
                 let width =
                     ui.available_width() - controls - if source.is_some() { 24. } else { 0. };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -1080,11 +1064,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
                     ui.painter()
                         .rect_filled(rect, 4., Color32::from_white_alpha(10));
                 }
-                let offset = if stat.is_total() || (badges && !detail) {
-                    28.
-                } else {
-                    8.
-                };
+                let offset = if stat.is_total() || badges { 28. } else { 8. };
                 if stat.is_total() {
                     ui.painter().text(
                         rect.left_center() + vec2(16., 0.),
@@ -1121,24 +1101,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
                 } else {
                     0.
                 };
-                let label = match stat.id.as_str() {
-                    ILVL => format!("Уровень предмета: {}", stat.value.unwrap_or_default()),
-                    QUALITY => format!("Качество: {}%", stat.value.unwrap_or_default()),
-                    "req_filters.lvl" => {
-                        format!("Требуемый уровень: {}", stat.value.unwrap_or_default())
-                    }
-                    "equipment_filters.rune_sockets" => {
-                        format!("Гнёзда: {}", stat.value.unwrap_or_default())
-                    }
-                    "equipment_filters.ar" => format!("Броня: {}", stat.value.unwrap_or_default()),
-                    "equipment_filters.ev" => {
-                        format!("Уклонение: {}", stat.value.unwrap_or_default())
-                    }
-                    "equipment_filters.es" => {
-                        format!("Энергетический щит: {}", stat.value.unwrap_or_default())
-                    }
-                    _ => stat.label.trim_end_matches(" (implicit)").to_owned(),
-                };
+                let label = stat.label.trim_end_matches(" (implicit)").to_owned();
                 let job = egui::text::LayoutJob {
                     wrap: egui::text::TextWrapping::truncate_at_width(
                         rect.width() - offset - tier_width - 2.,
@@ -1242,11 +1205,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
                 if let Some(source) = source {
                     changed |= filters::source_lock(ui, stat, source);
                 }
-                changed |= if stepper {
-                    filters::stepper(ui, stat, p)
-                } else {
-                    filters::bounds(ui, stat, p)
-                };
+                changed |= filters::bounds(ui, stat, p);
             });
         });
     changed

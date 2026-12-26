@@ -90,6 +90,27 @@ fn description(item: &Value) -> Vec<(String, Option<ModSource>)> {
             lines.push((clean(text), None));
         }
     }
+    if let Some(sockets) = item["sockets"].as_array() {
+        let count = sockets.iter().filter(|s| s["type"] == "rune").count();
+        if count > 0 {
+            lines.push((format!("Гнёзда: {count}"), None));
+        }
+    }
+    if let Some(props) = item["properties"].as_array()
+        && let Some(prop) = props
+            .iter()
+            .find(|p| p["type"] == 25 || matches!(p["name"].as_str(), Some("Spirit" | "[Spirit]")))
+        && let Some(value) = prop["values"][0][0].as_str()
+    {
+        lines.push((format!("Spirit: {value}"), None));
+    }
+    if let Some(skills) = item["grantedSkills"].as_array() {
+        for skill in skills {
+            if let Some(text) = skill["values"][0][0].as_str() {
+                lines.push((format!("Grants Skill: {}", clean(text)), None));
+            }
+        }
+    }
     for key in [
         "implicitMods",
         "runeMods",
@@ -940,6 +961,49 @@ mod tests {
         assert_eq!(cooldown(&h), 60);
         h.insert("retry-after", "85".parse().unwrap());
         assert_eq!(cooldown(&h), 85);
+    }
+
+    #[test]
+    #[ignore = "one real search for a craftable magic sceptre"]
+    fn live_trade_search_sceptre() {
+        let item = crate::item::Parser::default()
+            .parse(include_str!("../examples/chronal-sceptre.txt"))
+            .unwrap();
+        let req = Request {
+            league: "Conquerors of Wraeclast".into(),
+            filters: crate::trade::query(
+                &item,
+                &Default::default(),
+                Default::default(),
+                Default::default(),
+            ),
+            sort: Sort::default(),
+        };
+        let rows = fetch(
+            &crate::scout::client().unwrap(),
+            &req,
+            &mut Instant::now(),
+            &mut RateCache::default(),
+        )
+        .unwrap();
+        println!("{} sceptres, {} prices", rows.total, rows.prices.len());
+        for price in rows.prices {
+            assert!(price.level.is_some_and(|level| level >= 82));
+            let properties: Vec<_> = price
+                .description
+                .iter()
+                .map(|(line, _)| line.as_str())
+                .collect();
+            println!(
+                "{} {}: {:?}",
+                price.amount,
+                price.currency,
+                properties.iter().take(4).collect::<Vec<_>>()
+            );
+            assert!(properties.contains(&"Chronal Sceptre"));
+            assert!(properties.iter().any(|s| s.starts_with("Spirit: ")));
+            assert!(properties.iter().any(|s| s.contains("Transience")));
+        }
     }
 
     #[test]

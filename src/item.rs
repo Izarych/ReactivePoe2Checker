@@ -15,6 +15,7 @@ struct Labels {
     evasion: String,
     shield: String,
     sockets: String,
+    spirit: String,
     requires: String,
     tier: String,
     corrupted: String,
@@ -283,12 +284,18 @@ impl Stat {
     pub fn is_total(&self) -> bool {
         matches!(self.id.as_str(), TOTAL_RES | TOTAL_ATTRIBUTES)
     }
+
+    pub fn is_skill(&self) -> bool {
+        self.id.starts_with("skill.")
+    }
 }
 
 pub const TOTAL_RES: &str = "pseudo.pseudo_total_elemental_resistance";
 pub const TOTAL_ATTRIBUTES: &str = "pseudo.pseudo_total_attributes";
 pub const ILVL: &str = "type_filters.ilvl";
 pub const QUALITY: &str = "type_filters.quality";
+pub const SOCKETS: &str = "equipment_filters.rune_sockets";
+pub const SPIRIT: &str = "equipment_filters.spirit";
 pub const EMPTY_PREFIX: &str = "pseudo.pseudo_number_of_empty_prefix_mods";
 pub const EMPTY_SUFFIX: &str = "pseudo.pseudo_number_of_empty_suffix_mods";
 
@@ -401,7 +408,14 @@ impl Item {
         // A sparse fractured base is valued for the affix that survives crafting.
         // A fully rolled item may already be worth more as finished equipment.
         let sparse = self.affixes <= 3 && self.stats.iter().any(|s| s.id.starts_with("fractured."));
-        let base = self.rarity == "Normal" || (self.rarity == "Magic" && self.affixes <= 1);
+        // A magic sceptre can have a full prefix and suffix but still be
+        // traded as a base for its Spirit, sockets and built-in skill.
+        let base = self.rarity == "Normal"
+            || (self.rarity == "Magic"
+                && (self.affixes <= 1
+                    || self.details.iter().any(|d| {
+                        d.id == SPIRIT || d.is_skill() || (d.id == SOCKETS && d.value >= Some(2.))
+                    })));
         self.select_mode(if self.can_craft() && (base || sparse) {
             Pricing::Craft
         } else {
@@ -416,7 +430,8 @@ impl Item {
             Pricing::Quick
         };
         for detail in &mut self.details {
-            detail.selected = self.pricing == Pricing::Craft && detail.id == ILVL;
+            detail.selected = self.pricing == Pricing::Craft
+                && (matches!(detail.id.as_str(), ILVL | SOCKETS | SPIRIT) || detail.is_skill());
             detail.reset_range();
         }
         if self.pricing == Pricing::Craft {
@@ -445,6 +460,37 @@ impl Item {
 fn property(line: &str) -> Option<(&str, &str)> {
     line.split_once([':', '：'])
         .map(|(k, v)| (k.trim(), v.trim()))
+}
+
+pub fn has_item_header(text: &str) -> bool {
+    text.contains("--------")
+        && text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(6)
+            .filter_map(property)
+            .any(|(key, _)| LANGUAGES.iter().any(|l| l.rarity == key))
+}
+
+fn granted_skill(key: &str, value: &str, dict: &Dictionary) -> Option<Stat> {
+    let level = NUMBER.find(value)?;
+    let template = format!("{key}: {}", NUMBER.replace(value, "#"));
+    // Some skills have several different Trade IDs with identical names.
+    // Avoid adding an ambiguous constraint to an automatic search.
+    let [Template(id, _, _)] = dict.1.get(&template)?.as_slice() else {
+        return None;
+    };
+    if !id.starts_with("skill.") {
+        return None;
+    }
+    Some(Stat::new(
+        &format!("{key}: {value}"),
+        id,
+        Some(level.as_str().parse().ok()?),
+        0,
+    ))
 }
 
 fn quality_label(key: &str, label: &str) -> bool {
@@ -739,6 +785,9 @@ impl Parser {
                 .chain(body.iter().take(2))
                 .find_map(|line| weapon_class(line))
                 .map(str::to_owned);
+            if category.is_none() && entry.is_some_and(|e| e.1.ends_with(" Sceptre")) {
+                category = Some("weapon.sceptre".into());
+            }
         }
         let mut item = Item {
             language,
@@ -815,7 +864,9 @@ impl Parser {
                 } else if gear && key == labels.shield {
                     "equipment_filters.es"
                 } else if equipment && key == labels.sockets {
-                    "equipment_filters.rune_sockets"
+                    SOCKETS
+                } else if gear && key == labels.spirit {
+                    SPIRIT
                 } else if gear
                     && (key == labels.level
                         || (key == labels.requires && raw.starts_with(&labels.level)))
@@ -826,12 +877,19 @@ impl Parser {
                 } else if key == labels.level && rarity == "Gem" {
                     "misc_filters.gem_level"
                 } else {
-                    if gear {
+                    if equipment
+                        && group == 0
+                        && let Some(skill) = granted_skill(key, raw, dict)
+                    {
+                        if !item.details.iter().any(|s| s.id == skill.id) {
+                            item.details.push(skill);
+                        }
+                    } else if gear {
                         weapon.property(labels, key, raw);
                     }
                     continue;
                 };
-                let value = if field == "equipment_filters.rune_sockets" {
+                let value = if field == SOCKETS {
                     let sockets = raw.chars().filter(|&ch| ch == 'S').count();
                     (sockets > 0).then_some(sockets as f64)
                 } else {
@@ -962,6 +1020,8 @@ impl Parser {
             ILVL => 0,
             "req_filters.lvl" => 1,
             QUALITY => 2,
+            SPIRIT => 4,
+            _ if s.is_skill() => 5,
             _ => 3,
         });
         item.select_best();

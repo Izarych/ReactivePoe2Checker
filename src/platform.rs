@@ -11,7 +11,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{DataExchange::*, Memory::*, Threading::*},
+    System::Threading::*,
     UI::{
         Accessibility::*,
         Input::KeyboardAndMouse::*,
@@ -19,6 +19,8 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+mod clipboard;
 
 pub enum Action {
     Settings,
@@ -295,7 +297,7 @@ fn held(key: u16) -> bool {
     unsafe { GetAsyncKeyState(key as i32) < 0 }
 }
 
-fn activate(hwnd: HWND, binding: &Shortcut) -> Result<Option<String>, String> {
+fn activate(hwnd: HWND, overlay: HWND, binding: &Shortcut) -> Result<Option<String>, String> {
     let start = Instant::now();
     while held(VK_SHIFT) || held(VK_MENU) || (binding.command.is_some() && held(VK_CONTROL)) {
         if start.elapsed() > Duration::from_secs(1) {
@@ -313,57 +315,16 @@ fn activate(hwnd: HWND, binding: &Shortcut) -> Result<Option<String>, String> {
         send(hwnd, &events)?;
         return Ok(None);
     }
-    let before = unsafe { GetClipboardSequenceNumber() };
-    let mut copy = press(b'C' as u16).to_vec();
-    if !held(VK_CONTROL) {
-        copy.insert(0, input(VK_CONTROL, 0, 0));
-        copy.push(input(VK_CONTROL, 0, KEYEVENTF_KEYUP));
-    }
-    send(hwnd, &copy)?;
-    let now = Instant::now();
-    while now.elapsed() < Duration::from_millis(650) {
-        if unsafe { GetForegroundWindow() } != hwnd {
-            return Ok(None);
+    let text = clipboard::copy_item(hwnd, overlay, || {
+        let mut copy = press(b'C' as u16).to_vec();
+        if !held(VK_CONTROL) {
+            copy.insert(0, input(VK_CONTROL, 0, 0));
+            copy.push(input(VK_CONTROL, 0, KEYEVENTF_KEYUP));
         }
-        // Wait for a new sequence number; read the actual text at most once.
-        if unsafe { GetClipboardSequenceNumber() } != before
-            && unsafe { OpenClipboard(null_mut()) } != 0
-        {
-            let text = clipboard_text();
-            unsafe {
-                CloseClipboard();
-            }
-            return text
-                .map(Some)
-                .ok_or_else(|| "В буфере нет текста предмета".into());
-        }
-        thread::sleep(Duration::from_millis(8));
-    }
-    Err("Игра не скопировала предмет. Наведите мышь на него и повторите.".into())
-}
-
-/// Caller has opened the clipboard. Bound the allocation before dereferencing
-/// and release the lock even for invalid UTF-16.
-fn clipboard_text() -> Option<String> {
-    unsafe {
-        let handle = GetClipboardData(13); // CF_UNICODETEXT
-        if handle.is_null() {
-            return None;
-        }
-        let len = GlobalSize(handle) / 2;
-        if !(1..=65536).contains(&len) {
-            return None;
-        }
-        let ptr = GlobalLock(handle).cast::<u16>();
-        if ptr.is_null() {
-            return None;
-        }
-        let buf = std::slice::from_raw_parts(ptr, len);
-        let end = buf.iter().position(|&n| n == 0).unwrap_or(len);
-        let result = String::from_utf16(&buf[..end]).ok();
-        GlobalUnlock(handle);
-        result
-    }
+        send(hwnd, &copy)
+    })?;
+    // Restore the clipboard even if focus changed while the game was copying.
+    Ok(text.filter(|_| unsafe { GetForegroundWindow() } == hwnd))
 }
 
 unsafe extern "system" fn foreground_changed(
@@ -437,7 +398,7 @@ pub fn listen(window: Window, bindings: Bindings) {
                 }
                 WM_HOTKEY => {
                     if let (Some(hwnd), Some(binding)) = (game_window(), active.get(msg.wParam)) {
-                        match activate(hwnd, binding) {
+                        match activate(hwnd, window.handle as HWND, binding) {
                             Ok(Some(text)) => window.send(Action::Text(text)),
                             Ok(None) => {}
                             Err(error) => window.send(Action::Error(error)),

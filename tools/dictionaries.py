@@ -73,6 +73,7 @@ def labels(lang, texts):
         "evasion": texts["itemPropertyEvasionRating"],
         "shield": texts["itemPropertyEnergyShield"],
         "sockets": texts["itemPropertySockets"],
+        "spirit": texts["itemPropertySpirit"],
         "requires": texts["itemPropertyRequires"].rstrip(":： "),
         "tier": texts["itemPropertyMapTier"],
         "corrupted": texts["itemPropertyCorrupted"],
@@ -119,6 +120,9 @@ def generate(lang):
     stats = {}
     for stat in en_stats if lang == "en" else load(f"{lang}/trade-stats"):
         key, text = stat["id"], stat["text"]
+        if key.startswith("skill."):
+            stats.setdefault(text.strip(), []).append([key, 0, False])
+            continue
         if ".stat_" not in key or stat.get("options") or "\n" in text:
             continue
         english_text = by_stat.get(key, "")
