@@ -25,6 +25,9 @@ use std::{
 const API: &str = "https://www.pathofexile.com/api/trade2/";
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
 
+mod comparison;
+pub use comparison::Details;
+
 #[derive(Deserialize)]
 struct Matches {
     id: String,
@@ -77,14 +80,29 @@ pub struct Price {
     pub corrupted: bool,
     #[serde(skip)]
     pub description: Vec<(String, Option<ModSource>)>,
+    #[serde(skip)]
+    pub details: Details,
 }
 
 // Trade uses both plain text and inline links like [Evasion|Evasion Rating].
-fn description(item: &Value) -> Vec<(String, Option<ModSource>)> {
+fn clean(text: &str) -> String {
     static LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[(?:[^\[\]|]*\|)?([^\[\]]+)\]").unwrap());
+    LINK.replace_all(text, "$1").into_owned()
+}
+
+const MODS: [&str; 7] = [
+    "implicitMods",
+    "enchantMods",
+    "runeMods",
+    "explicitMods",
+    "craftedMods",
+    "fracturedMods",
+    "desecratedMods",
+];
+
+fn description(item: &Value) -> Vec<(String, Option<ModSource>)> {
     let mut lines = Vec::new();
-    let clean = |text: &str| LINK.replace_all(text, "$1").into_owned();
     for field in ["name", "baseType"] {
         if let Some(text) = item[field].as_str().filter(|s| !s.is_empty()) {
             lines.push((clean(text), None));
@@ -111,14 +129,7 @@ fn description(item: &Value) -> Vec<(String, Option<ModSource>)> {
             }
         }
     }
-    for key in [
-        "implicitMods",
-        "runeMods",
-        "explicitMods",
-        "craftedMods",
-        "fracturedMods",
-        "desecratedMods",
-    ] {
+    for key in MODS {
         if let Some(mods) = item[key].as_array() {
             for m in mods {
                 if let Some(text) = m.as_str().or_else(|| m["description"].as_str()) {
@@ -223,9 +234,13 @@ impl Page {
                     .filter(|n| !n.trim().is_empty());
                 price.level = hit.item["ilvl"].as_u64().filter(|v| *v > 0);
                 price.quality = quality(&hit.item);
-                price.dps = hit.item["extended"]["dps"].as_f64().filter(|v| *v > 0.);
                 price.corrupted = corrupted(&hit.item);
                 price.description = description(&hit.item);
+                price.details = Details::from_trade(&hit.item);
+                price.dps = price
+                    .details
+                    .dps()
+                    .or_else(|| hit.item["extended"]["dps"].as_f64().filter(|v| *v > 0.));
                 price.exalted = rates
                     .get(&price.currency)
                     .map(|rate| price.amount * rate)
@@ -989,6 +1004,13 @@ mod tests {
         println!("{} sceptres, {} prices", rows.total, rows.prices.len());
         for price in rows.prices {
             assert!(price.level.is_some_and(|level| level >= 82));
+            for stat in item.details.iter().filter(|s| s.selected) {
+                assert!(
+                    price.value(stat).is_some_and(|v| v >= stat.value.unwrap()),
+                    "{}",
+                    stat.id
+                );
+            }
             let properties: Vec<_> = price
                 .description
                 .iter()

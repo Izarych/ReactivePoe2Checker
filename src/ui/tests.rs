@@ -15,7 +15,13 @@ fn click_events(
         .shapes
         .iter()
         .filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
+            egui::Shape::Text(t)
+                if t.galley.text() == label
+                    || (matches!(label, "Моды" | "Σ Суммы")
+                        && t.galley.text().starts_with(label)) =>
+            {
+                Some(t.pos + t.galley.size() / 2.)
+            }
             _ => None,
         })
         .nth(nth)
@@ -73,6 +79,103 @@ fn checking_again_replaces_the_offer_and_clears_stale_updates() {
 
 fn one_divine() -> listings::Price {
     serde_json::from_str(r#"{"amount":1,"currency":"divine"}"#).unwrap()
+}
+
+#[test]
+fn comparison_pages_select_and_copy_sellers_without_changing_filters() {
+    let ctx = egui::Context::default();
+    theme::fonts(&ctx);
+    Theme::Jade.apply(&ctx);
+    let p = Theme::Jade.palette();
+    let item = Parser::default()
+        .parse(include_str!("../../examples/chronal-sceptre.txt"))
+        .unwrap();
+    let details = listings::Details::from_trade(&serde_json::json!({
+        "baseType":"Chronal Sceptre",
+        "properties":[{"type":25,"values":[["149",1]]}],
+        "explicitMods":[{"hash":"stat.explicit.stat_3984865854","description":"49% increased [Spirit]"}],
+        "grantedSkills":[{"hash":"stat.skill.transience","values":[["Level 20 Transience",25]]}]
+    }));
+    let prices = (0..5)
+        .map(|i| listings::Price {
+            account: Some(format!("Seller{i}")),
+            amount: 41. + i as f64,
+            details: details.clone(),
+            ..one_divine()
+        })
+        .collect();
+    let state = State::Done(listings::Results {
+        id: "test".into(),
+        total: 5,
+        prices,
+        divine_rate: None,
+    });
+    let mut icons = None;
+    let mut view = None::<comparison::Comparison>;
+    let mut sort = Sort::default();
+    let mut listed = 0;
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(450., 640.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(418.);
+                    if let Some(comp) = &mut view {
+                        let State::Done(rows) = &state else {
+                            unreachable!()
+                        };
+                        if matches!(
+                            comp.show(ui, p, &item, rows, icons.as_ref().unwrap()),
+                            comparison::Action::Back
+                        ) {
+                            view = None;
+                        }
+                    } else if listings_ui(ui, p, &state, &mut icons, &mut sort, Some(&mut listed)) {
+                        view = Some(Default::default());
+                    }
+                });
+            },
+        )
+    };
+    let mut click = |label| {
+        let out = frame(vec![]);
+        let [down, up] = click_events(&out, label, Primary, 0);
+        frame(down);
+        (frame(up), frame(vec![]))
+    };
+    let (_, out) = click("Сравнить");
+    for label in ["1–4 из 5", "Transience", "20", "149", "49%", "Seller0"] {
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label)),
+            "{label}"
+        );
+    }
+    click("43");
+    for (seller, next) in [
+        ("Seller2", "→"),
+        ("Seller4", "←"),
+        ("Seller0", "← К фильтрам"),
+    ] {
+        assert!(
+            click(seller)
+                .0
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c,egui::OutputCommand::CopyText(name) if name==seller))
+        );
+        click(next);
+    }
+    click("Сравнить");
 }
 
 #[test]
@@ -148,12 +251,12 @@ fn base_parameters_are_separate_from_modifiers_and_editable() {
             })
             .unwrap_or_else(|| panic!("Missing label: {label}"))
     };
-    assert!(y("Параметры базы") < y("iLvl ≥82"));
-    assert_eq!(y("iLvl ≥82"), y("Кач. 0%"));
-    assert_eq!(y("Гнёзда ≥2"), y("Spirit ≥137"));
-    assert!(y("Spirit ≥137") < y("Модификаторы"));
-    assert!(y("Модификаторы") < y("37% increased Spirit"));
-    let [down, up] = click_events(&out, "Параметры базы", Primary, 0);
+    assert!(y("База") < y("iLvl"));
+    assert_eq!(y("iLvl"), y("Качество"));
+    assert_eq!(y("Гнёзда"), y("Spirit"));
+    assert!(y("≥137") < y("Моды  0/4"));
+    assert!(y("Моды  0/4") < y("37% increased Spirit"));
+    let [down, up] = click_events(&out, "База", Primary, 0);
     frame(down);
     assert_eq!(frame(up).1, original);
     let (folded, query) = frame(vec![]);
@@ -162,7 +265,7 @@ fn base_parameters_are_separate_from_modifiers_and_editable() {
         !folded
             .shapes
             .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Spirit ≥137"))
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Spirit"))
     );
     assert!(
         folded
@@ -176,12 +279,32 @@ fn base_parameters_are_separate_from_modifiers_and_editable() {
         frame(down);
         frame(up).1
     };
-    assert_eq!(click("Параметры базы", Primary), original);
-    let off = click("Spirit ≥137", Primary);
+    assert_eq!(click("База", Primary), original);
+    for label in [
+        "iLvl",
+        "Гнёзда",
+        "Треб. ур.",
+        "Качество",
+        "Grants Skill: Level ≥19 Transience",
+    ] {
+        assert_ne!(click(label, Primary), original, "{label}");
+        assert_eq!(
+            click(
+                if label.starts_with("Grants") {
+                    "Grants Skill: Level 19 Transience"
+                } else {
+                    label
+                },
+                Primary
+            ),
+            original
+        );
+    }
+    let off = click("≥137", Primary);
     assert!(off["filters"]["equipment_filters"]["filters"]["spirit"].is_null());
     assert_eq!(off["stats"], original["stats"]);
-    assert_eq!(click("Spirit 137", Primary), original);
-    click("Spirit ≥137", Secondary);
+    assert_eq!(click("Spirit", Primary), original);
+    click("Spirit", Secondary);
     let exact = click("Задать", Primary);
     assert_eq!(
         exact["filters"]["equipment_filters"]["filters"]["spirit"],
@@ -191,6 +314,9 @@ fn base_parameters_are_separate_from_modifiers_and_editable() {
     let both = click("37% increased Spirit", Primary);
     assert_eq!(both["filters"], exact["filters"]);
     assert_eq!(both["stats"][0]["filters"].as_array().unwrap().len(), 2);
+    let cleared = click("Сбросить", Primary);
+    assert!(cleared["filters"]["equipment_filters"].is_null());
+    assert_eq!(cleared["stats"][0]["filters"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -229,8 +355,6 @@ fn identical_stat_types_keep_their_own_sections() {
         "+12% to Lightning Resistance (rune)",
         "Модификаторы",
         "+34% to Lightning Resistance",
-        "Суммы",
-        "Σ",
     ] {
         assert!(
             iter.any(|s| *s == label),
@@ -293,7 +417,7 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
         .collect();
     assert!(!labels.contains(&"Обычное"));
     assert!(labels.contains(&"18% increased Rarity of Items found"));
-    assert_eq!(labels.iter().filter(|&&s| s == "Σ").count(), 2);
+    assert!(labels.contains(&"Σ Суммы  0/2"));
     assert_eq!(labels.iter().filter(|&&s| s == "🔓").count(), 4);
     assert_eq!(
         original["stats"][0]["filters"][2]["id"],
@@ -316,11 +440,28 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
     );
     assert_eq!(click("🔒", 0), strict);
     assert_eq!(click("🔒", 0), original);
+    assert_eq!(click("Только выбранные", 0), original);
+    assert_eq!(click("Только выбранные", 0), original);
+    assert_eq!(click("Моды", 0), original);
+    assert_eq!(click("Моды", 0), original);
+    assert_eq!(
+        click("Броня", 0)["filters"]["equipment_filters"]["filters"]["ar"]["min"],
+        364.
+    );
+    assert_eq!(click("Броня", 0), original);
+    assert_eq!(click("≥145", 0), original);
+    assert_eq!(
+        click("Задать", 0)["stats"][0]["filters"][0]["value"]["max"],
+        145.
+    );
+    assert_eq!(click("×", 1), original);
+    click("Готово", 0);
     let dex = click("+22 to Dexterity", 0);
     assert_eq!(
         dex["stats"][0]["filters"][1]["id"],
         "explicit.stat_3261801346"
     );
+    assert_eq!(click("Σ Суммы", 0), dex);
     let total = click("+22 total to Attributes", 0);
     let mut expected = original.clone();
     expected["stats"][0]["filters"]
@@ -330,8 +471,11 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
             "id":"pseudo.pseudo_total_attributes","value":{"min":22.},"disabled":false
         }));
     assert_eq!(total, expected);
+    assert_eq!(click("Моды", 0), total);
     assert_eq!(click("+22 to Dexterity", 0), dex);
+    click("Σ Суммы", 0);
     assert_eq!(click("+22 total to Attributes", 0), total);
+    click("Моды", 0);
     let locked_dex = click("🔓", 1);
     assert_eq!(
         locked_dex["stats"][0]["filters"][1]["id"],
@@ -341,6 +485,7 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
         locked_dex["stats"][0]["filters"].as_array().unwrap().len(),
         4
     );
+    click("Σ Суммы", 0);
     assert_eq!(click("+22 total to Attributes", 0), total);
     let totals = click("+34% total Elemental Resistance", 0);
     let filters = expected["stats"][0]["filters"].as_array_mut().unwrap();
@@ -349,8 +494,11 @@ fn crafting_and_source_locks_change_only_the_intended_filters() {
         "id":"pseudo.pseudo_total_elemental_resistance","value":{"min":34.},"disabled":false
     }));
     assert_eq!(totals, expected);
+    click("Моды", 0);
     assert_eq!(click("+34% to Lightning Resistance", 0), total);
+    click("Σ Суммы", 0);
     assert_eq!(click("+34% total Elemental Resistance", 0), totals);
+    click("Моды", 0);
     let locked_lightning = click("🔓", 1);
     assert_eq!(
         locked_lightning["stats"][0]["filters"][1]["id"],
@@ -456,8 +604,8 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
     let quality =
         |q: &serde_json::Value| q["filters"]["type_filters"]["filters"]["quality"].clone();
     let zero = serde_json::json!({"min":0., "max":0.});
-    assert_eq!(quality(&click_nth("Кач. 0%", Primary, 0).1), zero);
-    assert!(quality(&click_nth("Кач. =0%", Primary, 0).1).is_null());
+    assert_eq!(quality(&click_nth("Качество", Primary, 0).1), zero);
+    assert!(quality(&click_nth("=0%", Primary, 0).1).is_null());
     // The second pair of −/+ buttons controls quality independently of iLvl.
     assert_eq!(
         quality(&click_nth("+", Primary, 1).1),
@@ -465,7 +613,7 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
     );
     assert_eq!(quality(&click_nth("−", Primary, 1).1), zero);
     let mut click = |label: &str, button| click_nth(label, button, 0);
-    click("Кач. =0%", Secondary);
+    click("Качество", Secondary);
     assert_eq!(
         quality(&click("≥20%", Primary).1),
         serde_json::json!({"min":20.})
@@ -476,12 +624,12 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
     let ilvl = |q: &serde_json::Value| q["filters"]["type_filters"]["filters"]["ilvl"].clone();
     assert!(click("Hardened Bracers", Primary).1["type"].is_null());
     assert_eq!(click("Весь класс", Primary).1["type"], "Hardened Bracers");
-    assert_eq!(ilvl(&click("iLvl 82", Primary).1)["min"], 82.);
-    assert!(ilvl(&click("iLvl ≥82", Primary).1).is_null());
+    assert_eq!(ilvl(&click("iLvl", Primary).1)["min"], 82.);
+    assert!(ilvl(&click("≥82", Primary).1).is_null());
     assert_eq!(ilvl(&click("+", Primary).1)["min"], 83.);
     assert_eq!(ilvl(&click("−", Primary).1)["min"], 82.);
     click("+", Primary);
-    click("iLvl ≥83", Secondary);
+    click("≥83", Secondary);
     let exact = serde_json::json!({"min": 83., "max": 83.});
     assert_eq!(ilvl(&click("Задать", Primary).1), exact);
     click("Готово", Primary);

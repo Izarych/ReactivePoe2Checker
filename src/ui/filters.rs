@@ -95,11 +95,10 @@ fn value_label(stat: &Stat) -> String {
     }
 }
 
-fn base_label(stat: &Stat) -> String {
-    let value = value_label(stat);
-    let name = match stat.id.as_str() {
+pub(super) fn base_name(stat: &Stat) -> &str {
+    match stat.id.as_str() {
         ILVL => "iLvl",
-        QUALITY => return format!("Кач. {value}%"),
+        QUALITY => "Качество",
         "req_filters.lvl" => "Треб. ур.",
         SOCKETS => "Гнёзда",
         SPIRIT => "Spirit",
@@ -109,86 +108,133 @@ fn base_label(stat: &Stat) -> String {
         "equipment_filters.dps" => "DPS",
         "equipment_filters.pdps" => "Физ. DPS",
         "equipment_filters.edps" => "Стих. DPS",
-        "equipment_filters.crit" => return format!("Крит. {value}%"),
+        "equipment_filters.crit" => "Крит.",
         "equipment_filters.aps" => "Атак/с",
         "map_filters.map_tier" => "Тир карты",
         "misc_filters.gem_level" => "Ур. камня",
         EMPTY_PREFIX => "Своб. префиксы",
         EMPTY_SUFFIX => "Своб. суффиксы",
-        _ => {
-            return stat
-                .label
-                .replacen(&stat.value.unwrap_or_default().to_string(), &value, 1);
-        }
-    };
-    format!("{name} {value}")
+        _ => &stat.label,
+    }
 }
 
 fn base_control(ui: &mut Ui, stat: &mut Stat, p: Palette, width: f32) -> bool {
-    let stepper = matches!(stat.id.as_str(), ILVL | QUALITY);
-    let mut changed = false;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 24.), egui::Sense::hover());
-    let (fill, edge, text) = if stat.selected {
-        (p.active, p.accent.gamma_multiply(0.7), TEXT)
-    } else {
-        (p.card, p.edge, Color32::from_rgb(205, 209, 224))
-    };
-    ui.painter()
-        .rect(rect, 5., fill, (1., edge), egui::StrokeKind::Inside);
-    if stat.selected {
-        let bar = egui::Rect::from_center_size(rect.left_center() + vec2(3., 0.), vec2(3., 16.));
-        ui.painter().rect_filled(bar, 2., p.accent);
+    let skill = stat.is_skill();
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(width, if skill { 26. } else { 42. }),
+        egui::Sense::hover(),
+    );
+    let mut value = value_label(stat);
+    if matches!(stat.id.as_str(), QUALITY | "equipment_filters.crit") {
+        value.push('%');
     }
-    let mut button = |rect, label: &str, color| {
-        let response = ui.place(
-            rect,
-            egui::Button::new(bold(label, 13., color))
-                .frame(false)
-                .truncate(),
-        );
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(rect.shrink(1.), 4., Color32::from_white_alpha(14));
-        }
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    };
+    if skill {
+        value = stat
+            .label
+            .replacen(&stat.value.unwrap_or_default().to_string(), &value, 1);
+    }
+    let stepper = matches!(stat.id.as_str(), ILVL | QUALITY) && value.chars().count() <= 4;
+    let mut digits = rect;
+    if !skill {
+        digits.min.y += 18.;
+    }
     let middle = if stepper {
-        rect.shrink2(vec2(22., 0.))
+        digits.shrink2(vec2(16., 0.))
     } else {
-        rect
+        digits
     };
-    let response = button(middle, &base_label(stat), text).on_hover_ui(|ui| {
-        ui.label(&stat.label);
-        if stat.id == SPIRIT {
+    let response = ui.interact(middle, ui.id().with("value"), egui::Sense::click());
+    let response = if skill {
+        response
+    } else {
+        response.union(ui.interact(
+            rect.with_max_y(digits.top()),
+            ui.id().with("name"),
+            egui::Sense::click(),
+        ))
+    };
+    let accent = stat.selected || response.hovered();
+    if accent {
+        ui.painter()
+            .rect_filled(rect, 5., if stat.selected { p.active } else { p.edge });
+    }
+    if stat.selected {
+        ui.painter().hline(
+            rect.left() + 6. ..=rect.right() - 6.,
+            rect.bottom() - 1.,
+            (2., p.accent),
+        );
+    }
+    if !skill {
+        ui.painter().text(
+            rect.center_top() + vec2(0., 2.),
+            egui::Align2::CENTER_TOP,
+            base_name(stat),
+            egui::FontId::proportional(12.),
+            if accent { p.accent } else { MUTED },
+        );
+    }
+    let text = if accent { p.accent } else { TEXT };
+    let font = egui::FontId::new(
+        if skill { 13.5 } else { 15. },
+        egui::FontFamily::Name("semibold".into()),
+    );
+    let label = ui.painter().layout_no_wrap(value.clone(), font, text);
+    if label.size().x <= middle.width() {
+        ui.painter()
+            .galley(middle.center() - label.size() / 2., label, text);
+    } else {
+        super::table_text(ui, middle, &value, egui::Align::Center, text);
+    }
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.label(&stat.label);
+            if stat.selected {
+                ui.label(bold(&value, 14., p.accent));
+            }
+            if stat.id == SPIRIT {
+                ui.label(hint(
+                    "Итоговый Spirit на предмете. Процентный модификатор ищется отдельно.",
+                ));
+            }
             ui.label(hint(
-                "Итоговый Spirit на предмете. Процентный модификатор ищется отдельно.",
+                "Клик — включить или снять фильтр. ПКМ — задать диапазон.",
             ));
-        }
-        ui.label(hint(
-            "Клик — включить или снять фильтр. ПКМ — задать диапазон.",
-        ));
-    });
-    if response.clicked() {
+        });
+    let mut changed = response.clicked();
+    if changed {
         stat.selected = !stat.selected;
-        changed = true;
     }
     changed |= range_menu(&response, stat);
     if stepper {
         for (area, sign, delta, tip) in [
             (
-                rect.with_max_x(middle.left()),
+                digits.with_max_x(middle.left()),
                 "−",
                 -1.,
                 "Уменьшить минимум",
             ),
             (
-                rect.with_min_x(middle.right()),
+                digits.with_min_x(middle.right()),
                 "+",
                 1.,
                 "Увеличить минимум",
             ),
         ] {
-            if button(area, sign, MUTED).on_hover_text(tip).clicked() {
+            let stepper = ui.interact(area, ui.id().with(sign), egui::Sense::click());
+            ui.painter().text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                sign,
+                egui::FontId::proportional(14.),
+                if stepper.hovered() { p.accent } else { MUTED },
+            );
+            if stepper
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip)
+                .clicked()
+            {
                 step(stat, delta);
                 changed = true;
             }
@@ -306,7 +352,7 @@ pub(super) fn item(ui: &mut Ui, item: &mut Item, filters: &mut Filters, p: Palet
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Section {
+pub(super) enum Section {
     Base,
     Implicit,
     Rune,
@@ -315,7 +361,7 @@ enum Section {
 }
 
 impl Section {
-    fn of(stat: &Stat) -> Self {
+    pub(super) fn of(stat: &Stat) -> Self {
         if stat.is_total() {
             return Self::Totals;
         }
@@ -328,9 +374,9 @@ impl Section {
         }
     }
 
-    fn title(self) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
-            Self::Base => "Параметры базы",
+            Self::Base => "База",
             Self::Implicit => "Встроенные свойства",
             Self::Rune => "Руны и чары",
             Self::Mods => "Модификаторы",
@@ -342,6 +388,9 @@ impl Section {
 #[derive(Default)]
 pub(super) struct Sections {
     folded: std::collections::HashSet<Section>,
+    totals: bool,
+    selected_only: bool,
+    collapsed: bool,
 }
 
 impl Sections {
@@ -390,30 +439,18 @@ impl Sections {
             egui::FontId::proportional(12.),
             if active > 0 { p.accent } else { MUTED },
         );
-        let end = if folded {
-            rect.right()
-        } else if section != Section::Base {
-            let right = ui.max_rect().right() - 3.;
-            for (name, x) in [("Мин.", right - 79.), ("Макс.", right - 25.)] {
-                ui.painter().text(
-                    egui::pos2(x, rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    name,
-                    egui::FontId::proportional(12.),
-                    MUTED,
-                );
-            }
-            right - 104.
-        } else {
+        let end = if !folded && section == Section::Base {
             ui.painter()
                 .text(
                     rect.right_center(),
                     egui::Align2::RIGHT_CENTER,
-                    "ПКМ — диапазон",
+                    "Клик — фильтр · ПКМ — диапазон",
                     egui::FontId::proportional(12.),
                     MUTED,
                 )
                 .left()
+        } else {
+            rect.right()
         };
         ui.painter().hline(
             count.right() + 8. ..=end - 8.,
@@ -445,24 +482,39 @@ impl Sections {
 
 fn base_parameters(ui: &mut Ui, base: &mut [&mut Stat], p: Palette) -> bool {
     let group = |s: &Stat| match s.id.as_str() {
-        ILVL | QUALITY | "req_filters.lvl" | "map_filters.map_tier" | "misc_filters.gem_level" => 0,
-        "equipment_filters.aps" | "equipment_filters.crit" => 2,
-        EMPTY_PREFIX | EMPTY_SUFFIX => 3,
-        _ if s.is_skill() => 4,
-        _ => 1,
+        ILVL => 0,
+        "req_filters.lvl" => 1,
+        QUALITY => 2,
+        SOCKETS => 4,
+        EMPTY_PREFIX | EMPTY_SUFFIX => 5,
+        _ if s.is_skill() => 6,
+        _ => 3,
     };
     base.sort_by_key(|s| group(s));
     let mut changed = false;
-    for fields in base.chunk_by_mut(|a, b| group(a) == group(b)) {
-        let columns = if fields[0].is_skill() { 1 } else { 3 };
+    for fields in base.chunk_by_mut(|a, b| group(a).max(4) == group(b).max(4)) {
+        let columns = match group(fields[0]) {
+            6 => 1,
+            5 => 2,
+            _ if fields.len() > 5 => fields.len().div_ceil(2),
+            _ => 5,
+        };
         for row in fields.chunks_mut(columns) {
             ui.horizontal(|ui| {
                 let gap = ui.spacing().item_spacing.x;
                 let width = (ui.available_width() + gap) / row.len() as f32 - gap;
-                for stat in row {
-                    ui.push_id(egui::Id::new(&stat.id), |ui| {
+                for (i, stat) in row.iter_mut().enumerate() {
+                    let cell = ui.push_id(egui::Id::new(&stat.id), |ui| {
                         changed |= base_control(ui, stat, p, width);
                     });
+                    if i > 0 {
+                        let rect = cell.response.rect;
+                        ui.painter().vline(
+                            rect.left() - gap / 2.,
+                            rect.top() + 6. ..=rect.bottom() - 6.,
+                            (1., p.edge),
+                        );
+                    }
                 }
             });
         }
@@ -487,8 +539,90 @@ pub(super) fn properties(
         .chain(&mut item.stats)
         .filter(|s| Section::of(s) == Section::Base)
         .collect();
-    let mut changed = sections.show(ui, p, Section::Base, base.iter().map(|s| &**s))
-        && base_parameters(ui, &mut base, p);
+    let mut changed = false;
+    if !base.is_empty() {
+        crate::theme::card(p).inner_margin(6).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 80.;
+                ui.allocate_ui(vec2(width, 20.), |ui| {
+                    ui.set_width(width);
+                    sections.show(ui, p, Section::Base, base.iter().map(|s| &**s));
+                });
+                ui.add_space(10.);
+                if ui
+                    .add(egui::Button::new(hint("Сбросить")).frame(false))
+                    .on_hover_text("Снять только фильтры базы и вернуть исходные значения")
+                    .clicked()
+                {
+                    for stat in &mut base {
+                        stat.reset_range();
+                        stat.selected = false;
+                    }
+                    changed = true;
+                }
+            });
+            if !sections.folded.contains(&Section::Base) {
+                changed |= base_parameters(ui, &mut base, p);
+            }
+        });
+        ui.add_space(3.);
+    }
+    let mods = item
+        .stats
+        .iter()
+        .filter(|s| Section::of(s) != Section::Base);
+    let totals = item.details.iter().filter(|s| s.is_total());
+    if mods.clone().next().is_some() || totals.clone().next().is_some() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.;
+            for (sums, name, count, active) in [
+                (
+                    false,
+                    "Моды",
+                    mods.clone().count(),
+                    mods.filter(|s| s.selected).count(),
+                ),
+                (
+                    true,
+                    "Σ Суммы",
+                    totals.clone().count(),
+                    totals.filter(|s| s.selected).count(),
+                ),
+            ] {
+                if count == 0 {
+                    continue;
+                }
+                let label = format!("{name}  {active}/{count}");
+                if tab(
+                    ui,
+                    p,
+                    &label,
+                    sections.totals == sums && !sections.collapsed,
+                    if sums { 109. } else { 92. },
+                )
+                .on_hover_text("Повторный клик сворачивает список без изменения фильтров")
+                .clicked()
+                {
+                    sections.collapsed = sections.totals == sums && !sections.collapsed;
+                    sections.totals = sums;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .selectable_label(sections.selected_only, hint("Только выбранные"))
+                    .clicked()
+                {
+                    sections.selected_only = !sections.selected_only;
+                    sections.collapsed = false;
+                }
+            });
+        });
+    }
+    if sections.collapsed {
+        return changed;
+    }
+    let selected_only = sections.selected_only;
     let mut switch = None;
     let badges = item.stats.iter().any(|s| {
         s.rating
@@ -509,22 +643,28 @@ pub(super) fn properties(
         }
         changed |= edited;
     };
-    for section in [Section::Implicit, Section::Rune, Section::Mods] {
-        let in_section = |s: &Stat| Section::of(s) == section;
-        if sections.show(ui, p, section, item.stats.iter().filter(|s| in_section(s))) {
-            for stat in item.stats.iter_mut().filter(|s| in_section(s)) {
-                draw(ui, stat, &[]);
-            }
-        }
-    }
-    if sections.show(
-        ui,
-        p,
-        Section::Totals,
-        item.details.iter().filter(|s| s.is_total()),
-    ) {
-        for stat in item.details.iter_mut().filter(|s| s.is_total()) {
+    if sections.totals {
+        for stat in item
+            .details
+            .iter_mut()
+            .filter(|s| s.is_total() && (!selected_only || s.selected))
+        {
             draw(ui, stat, &item.stats);
+        }
+    } else {
+        let grouped = item
+            .stats
+            .iter()
+            .any(|s| matches!(Section::of(s), Section::Implicit | Section::Rune));
+        for section in [Section::Implicit, Section::Rune, Section::Mods] {
+            let in_section = |s: &Stat| Section::of(s) == section && (!selected_only || s.selected);
+            if !grouped
+                || sections.show(ui, p, section, item.stats.iter().filter(|s| in_section(s)))
+            {
+                for stat in item.stats.iter_mut().filter(|s| in_section(s)) {
+                    draw(ui, stat, &[]);
+                }
+            }
         }
     }
     if let Some((group, enabled)) = switch {
@@ -535,6 +675,28 @@ pub(super) fn properties(
             .on_hover_text(item.unmatched.join("\n"));
     }
     changed
+}
+
+fn tab(ui: &mut Ui, p: Palette, name: &str, active: bool, width: f32) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 27.), egui::Sense::click());
+    let color = if active || r.hovered() {
+        p.accent
+    } else {
+        MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        name,
+        egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into())),
+        color,
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 1.,
+        if active { (2., p.accent) } else { (1., p.edge) },
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub(super) fn modes(
@@ -576,20 +738,20 @@ pub(super) fn modes(
         ui.spacing_mut().item_spacing.x = 5.;
         ui.spacing_mut().button_padding = vec2(6., 2.);
         if item.can_craft() {
-            let width = (ui.available_width() - 150.) / 2.;
+            let width = (ui.available_width() - 136.) / 2.;
             for (mode, name, tip) in [
-                (
-                    Pricing::Craft,
-                    "База для крафта",
-                    "Точная база, редкость, iLvl, гнёзда, Spirit, уровень встроенного умения и Fractured",
-                ),
                 (
                     Pricing::Quick,
                     "Быстрая цена",
                     "До трёх важных свойств по значению, независимо от типа модификатора",
                 ),
+                (
+                    Pricing::Craft,
+                    "База для крафта",
+                    "Точная база, редкость, iLvl, гнёзда, Spirit, уровень встроенного умения и Fractured",
+                ),
             ] {
-                if chip(ui, p, name, width, item.pricing == mode)
+                if tab(ui, p, name, item.pricing == mode,width)
                     .on_hover_text(tip)
                     .clicked()
                 {
@@ -622,7 +784,7 @@ pub(super) fn modes(
     (run || reset, run)
 }
 
-fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
+fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool) -> bool {
     let (limits, decimals) = match stat.id.as_str() {
         ILVL | "req_filters.lvl" => (1.0..=100.0, 0),
         QUALITY => (0.0..=100.0, 0),
@@ -637,7 +799,7 @@ fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
     } else {
         (&mut stat.max, &mut stat.min, "макс.")
     };
-    let size = if inline { [50., 20.] } else { [82., 24.] };
+    let size = [82., 24.];
     let mut v = field.or(*other).or(stat.value).unwrap_or_default();
     let set = if field.is_some() {
         let speed = match stat.id.as_str() {
@@ -652,12 +814,7 @@ fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
             .speed(speed);
         ui.add_sized(size, edit).changed()
     } else {
-        let label = if inline {
-            hint("—")
-        } else {
-            RichText::new("Задать")
-        };
-        ui.add_sized(size, egui::Button::new(label))
+        ui.add_sized(size, egui::Button::new("Задать"))
             .on_hover_text(name)
             .clicked()
     };
@@ -678,19 +835,30 @@ pub(super) fn bounds(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
     if stat.value.is_none() {
         return false;
     }
-    ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
-    ui.visuals_mut().override_text_color = Some(if stat.selected { p.accent } else { MUTED });
-    let min_changed = bound(ui, stat, true, true);
-    let max_changed = bound(ui, stat, false, true);
-    min_changed || max_changed
+    let text = if stat.selected {
+        bold(value_label(stat), 13., p.accent)
+    } else {
+        bold("···", 14., MUTED)
+    };
+    let r = ui
+        .add_sized([68., 22.], egui::Button::new(text).frame(false).truncate())
+        .on_hover_text("Задать минимум и максимум");
+    let popup = egui::Popup::menu(&r).open_memory(
+        (r.clicked() || r.secondary_clicked()).then_some(egui::SetOpenCommand::Toggle),
+    );
+    edit_range(popup, stat)
 }
 
 pub(super) fn range_menu(response: &egui::Response, stat: &mut Stat) -> bool {
     if stat.value.is_none() {
         return false;
     }
+    edit_range(egui::Popup::context_menu(response), stat)
+}
+
+fn edit_range(popup: egui::Popup<'_>, stat: &mut Stat) -> bool {
     let mut changed = false;
-    egui::Popup::context_menu(response)
+    popup
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
             ui.set_width(218.);
@@ -724,7 +892,7 @@ pub(super) fn range_menu(response: &egui::Response, stat: &mut Stat) -> bool {
                         [83., 23.],
                         egui::Label::new(RichText::new(label).color(MUTED)),
                     );
-                    changed |= bound(ui, stat, lower, false);
+                    changed |= bound(ui, stat, lower);
                     let field = if lower { &mut stat.min } else { &mut stat.max };
                     if field.is_some()
                         && ui

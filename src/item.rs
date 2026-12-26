@@ -499,12 +499,20 @@ fn quality_label(key: &str, label: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.trim_start().starts_with(['(', '（']))
 }
 
-fn values(line: &str) -> Vec<f64> {
+pub(crate) fn values(line: &str) -> Vec<f64> {
     NUMBER
         .find_iter(line)
         .filter_map(|m| m.as_str().replace(',', ".").parse::<f64>().ok())
         .filter(|n| n.is_finite() && n.abs() < 1e9)
         .collect()
+}
+
+pub(crate) fn roll(text: &str) -> Option<f64> {
+    match values(text).as_slice() {
+        [v] => Some(*v),
+        [a, b] => Some((a + b) / 2.),
+        _ => None,
+    }
 }
 
 // Some new weapon bases have a Trade name but no class in the embedded data.
@@ -544,30 +552,31 @@ struct Weapon {
     crit: Option<f64>,
 }
 
+pub(crate) fn average_damage(raw: &str) -> f64 {
+    static DAMAGE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"([0-9]+)\s*[-–—]\s*([0-9]+)").unwrap());
+    DAMAGE
+        .captures_iter(raw)
+        .filter_map(|m| {
+            let a = m[1].parse::<u32>().ok()?;
+            let b = m[2].parse::<u32>().ok()?;
+            Some((a as f64 + b as f64) / 2.)
+        })
+        .sum::<f64>()
+}
+
 impl Weapon {
     fn property(&mut self, labels: &Labels, key: &str, raw: &str) {
-        static DAMAGE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"([0-9]+)\s*[-–—]\s*([0-9]+)").unwrap());
-        let damage = || {
-            DAMAGE
-                .captures_iter(raw)
-                .filter_map(|m| {
-                    let a = m[1].parse::<u32>().ok()?;
-                    let b = m[2].parse::<u32>().ok()?;
-                    Some((a as f64 + b as f64) / 2.)
-                })
-                .sum::<f64>()
-        };
         if key == labels.aps {
             self.aps = values(raw).first().copied();
         } else if key == labels.crit {
             self.crit = values(raw).first().copied();
         } else if key == labels.physical {
-            self.physical = damage();
+            self.physical = average_damage(raw);
         } else if labels.elemental.iter().any(|label| key == label) {
-            self.elemental += damage();
+            self.elemental += average_damage(raw);
         } else if key == labels.chaos {
-            self.chaos = damage();
+            self.chaos = average_damage(raw);
         }
     }
 
@@ -687,12 +696,7 @@ fn modifier(
         .iter()
         .filter(|t| t.0.split_once('.').is_some_and(|(k, _)| k == kind))
         .max_by_key(|t| t.2 == prefer_local)?;
-    let numbers = values(text);
-    let value = match numbers.as_slice() {
-        [v] => Some(*v),
-        [a, b] => Some((a + b) / 2.0),
-        _ => None,
-    };
+    let value = roll(text);
     let priority = if kind == "implicit" || kind == "rune" {
         0
     } else if *local && *weight == 65 {

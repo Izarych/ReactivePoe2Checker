@@ -21,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod comparison;
 mod filters;
 #[cfg(test)]
 mod tests;
@@ -104,6 +105,7 @@ pub struct Checker {
     trade_mode: TradeMode,
     filters: trade::Filters,
     sections: filters::Sections,
+    comparison: Option<comparison::Comparison>,
     error: Option<String>,
     start_hidden: bool,
     choosing_league: bool,
@@ -225,6 +227,7 @@ impl Checker {
             estimate: None,
             filters: trade::Filters::default(),
             sections: filters::Sections::default(),
+            comparison: None,
             error,
             start_hidden,
             choosing_league,
@@ -256,6 +259,7 @@ impl Checker {
     }
 
     fn clear_item(&mut self) {
+        self.comparison = None;
         self.window.dismiss_on_outside_click(false);
         self.search.reset();
         self.item = None;
@@ -544,9 +548,16 @@ impl Checker {
 
     fn title(&mut self, ui: &mut Ui, p: Palette) -> f32 {
         ui.horizontal(|ui| {
-            ui.image((self.logo.id(), vec2(34., 34.)));
-            ui.label(bold("Reactive", 19., TEXT));
-            ui.label(bold("POE 2", 11., p.accent));
+            if self.item.is_some() {
+                ui.spacing_mut().button_padding = vec2(6.,1.);
+                ui.spacing_mut().interact_size.y = 22.;
+                ui.image((self.logo.id(), vec2(24.,24.)));
+                ui.label(bold("Reactive", 14., p.accent));
+            } else {
+                ui.image((self.logo.id(), vec2(34., 34.)));
+                ui.label(bold("Reactive", 19., TEXT));
+                ui.label(bold("POE 2", 11., p.accent));
+            }
             let mut caption_end = None;
             if self.item.is_some() {
                 let width = (ui.available_width() - if self.update_check.available() {211.} else {135.}).max(0.);
@@ -811,7 +822,28 @@ impl Checker {
         let mut stats_changed = false;
         let mut filters_changed = false;
         ui.spacing_mut().item_spacing.y = 5.;
-        card(p).inner_margin(7).show(ui, |ui| {
+        if let Some(view) = &mut self.comparison
+            && let State::Done(rows) = &self.search.state
+            && !rows.prices.is_empty()
+        {
+            let item = self.item.as_ref().unwrap();
+            let icons = self
+                .currency_icons
+                .get_or_insert_with(|| CurrencyIcons::new(ui.ctx()));
+            let action = view.show(ui, p, item, rows, icons);
+            match action {
+                comparison::Action::Back => self.comparison = None,
+                comparison::Action::Trade => {
+                    let request = self.request();
+                    let link = trade::result_link(&request.league, &rows.id, &request.filters);
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                }
+                comparison::Action::None => {}
+            }
+            return;
+        }
+        self.comparison = None;
+        ui.scope(|ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.;
             let item = self.item.as_ref().unwrap();
@@ -837,6 +869,9 @@ impl Checker {
         let item = self.item.as_mut().unwrap();
         let mut relax = false;
         let (mode_changed, mut run) = filters::modes(ui, item, &mut self.filters, p);
+        if mode_changed {
+            self.sections = filters::Sections::default();
+        }
         stats_changed |= mode_changed;
         // Reserve room for search controls and at least two listings at normal height.
         let remaining = ui.available_height();
@@ -857,7 +892,8 @@ impl Checker {
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
             ui.spacing_mut().item_spacing.x = 6.;
-            ui.spacing_mut().interact_size.y = 31.;
+            ui.spacing_mut().interact_size.y = 26.;
+            ui.spacing_mut().button_padding.y = 2.;
             let width = (ui.available_width() - 6.) * 0.53;
             if exchange.is_some() {
                 ui.label("Stock ≥");
@@ -913,14 +949,16 @@ impl Checker {
             ui.ctx().request_repaint();
         }
         let (previous_sort, previous_period) = (self.sort, self.filters.listed);
-        listings_ui(
+        if listings_ui(
             ui,
             p,
             &self.search.state,
             &mut self.currency_icons,
             &mut self.sort,
             exchange.is_none().then_some(&mut self.filters.listed),
-        );
+        ) {
+            self.comparison = Some(comparison::Comparison::default());
+        }
         if exchange.is_some()
             && let State::Done(rows) = &mut self.search.state
         {
@@ -1030,9 +1068,13 @@ fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
 
 fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: &[Stat]) -> bool {
     let mut changed = false;
-    let height = 20.;
+    let height = 23.;
     let source = stat.source();
-    let fill = if stat.selected { p.active } else { p.card };
+    let fill = if stat.selected {
+        p.active
+    } else {
+        Color32::TRANSPARENT
+    };
     let color = if let Some(source) = source {
         filters::source_color(source)
     } else if stat.selected {
@@ -1049,7 +1091,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let controls = if stat.value.is_some() { 108. } else { 0. };
+                let controls = if stat.value.is_some() { 72. } else { 0. };
                 let width =
                     ui.available_width() - controls - if source.is_some() { 24. } else { 0. };
                 let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
@@ -1090,8 +1132,8 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
                 let tier_width = if let Some(tiers) = tiers {
                     ui.painter()
                         .text(
-                            rect.right_center() - vec2(3., 0.),
-                            egui::Align2::RIGHT_CENTER,
+                            rect.left_center() + vec2(offset, 0.),
+                            egui::Align2::LEFT_CENTER,
                             tiers,
                             egui::FontId::proportional(12.),
                             if stat.tier == Some(1) { GOLD } else { MUTED },
@@ -1121,7 +1163,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool, components: 
                 };
                 let line = ui.painter().layout_job(job);
                 ui.painter().galley(
-                    rect.left_center() + vec2(offset, -line.size().y / 2.),
+                    rect.left_center() + vec2(offset + tier_width, -line.size().y / 2.),
                     line,
                     color,
                 );
@@ -1252,11 +1294,18 @@ fn listings_ui(
     icons: &mut Option<CurrencyIcons>,
     sort: &mut Sort,
     listed: Option<&mut usize>,
-) {
+) -> bool {
+    let mut compare = false;
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        ui.spacing_mut().button_padding = vec2(6., 2.);
         ui.label(bold("Предложения", 15., TEXT));
         if let State::Done(rows) = state {
-            ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
+            ui.label(hint(rows.total.to_string()))
+                .on_hover_text(format!("Показано {} из {}", rows.prices.len(), rows.total));
+            if listed.is_some() && !rows.prices.is_empty() {
+                compare = ui.button(bold("Сравнить", 13., p.accent)).clicked();
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let Some(listed) = listed else {
@@ -1295,7 +1344,7 @@ fn listings_ui(
         State::Done(rows) => {
             if rows.prices.is_empty() {
                 ui.label(hint("Нет предложений с ценой"));
-                return;
+                return false;
             }
             let icons = icons.get_or_insert_with(|| CurrencyIcons::new(ui.ctx()));
             let now = chrono::Utc::now();
@@ -1315,6 +1364,7 @@ fn listings_ui(
                 });
         }
     }
+    compare
 }
 
 fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort, weapon: bool, bulk: bool) {
@@ -1442,22 +1492,7 @@ fn offer_row(
             TEXT,
         );
     }
-    let details = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing.y = 1.;
-        for (line, source) in &price.description {
-            if let Some(source) = source {
-                ui.colored_label(
-                    filters::source_color(*source),
-                    format!("{line} ({})", source.name()),
-                );
-            } else {
-                ui.label(line);
-            }
-        }
-        if price.corrupted {
-            ui.label(bold("Corrupted", 14., filters::CORRUPTED));
-        }
-    };
+    let details = |ui: &mut Ui| offer_details(ui, price);
     if !price.description.is_empty() || price.corrupted {
         ui.interact(
             level.union(quality).union(dps),
@@ -1503,6 +1538,23 @@ fn offer_row(
             );
     } else {
         table_text(ui, time, "—", Align::Max, MUTED);
+    }
+}
+
+fn offer_details(ui: &mut Ui, price: &listings::Price) {
+    ui.spacing_mut().item_spacing.y = 1.;
+    for (line, source) in &price.description {
+        if let Some(source) = source {
+            ui.colored_label(
+                filters::source_color(*source),
+                format!("{line} ({})", source.name()),
+            );
+        } else {
+            ui.label(line);
+        }
+    }
+    if price.corrupted {
+        ui.label(bold("Corrupted", 14., filters::CORRUPTED));
     }
 }
 
@@ -1562,7 +1614,15 @@ impl eframe::App for Checker {
             p.active = p.active.gamma_multiply(0.94);
         }
         let title = egui::TopBottomPanel::top("title")
-            .frame(egui::Frame::new().fill(p.bg).inner_margin(12))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .inner_margin(if self.item.is_some() {
+                        egui::Margin::symmetric(14, 5)
+                    } else {
+                        egui::Margin::same(12)
+                    }),
+            )
             .show(ctx, |ui| self.title(ui, p));
         let scale = ctx.pixels_per_point();
         let caption = (
