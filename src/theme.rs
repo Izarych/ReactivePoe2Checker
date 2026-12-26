@@ -1,4 +1,5 @@
 use crate::config::{Currency, Theme, TradeMode};
+use crate::listings::Price;
 use eframe::egui::{self, Color32 as Color, FontFamily, RichText, Stroke, Ui};
 
 pub const TEXT: Color = Color::from_rgb(240, 240, 244);
@@ -152,25 +153,15 @@ pub fn currency(ui: &mut Ui, choice: &mut Currency, width: f32) -> bool {
 
 pub fn trade_mode(ui: &mut Ui, choice: &mut TradeMode, width: f32) -> bool {
     let old = *choice;
-    let label = |mode| match mode {
-        TradeMode::InstantBuyout => "Instant Buyout",
-        TradeMode::InPerson => "У игрока",
-    };
-    let tip = |mode| match mode {
-        TradeMode::InstantBuyout => "Мгновенная покупка без участия продавца",
-        TradeMode::InPerson => "In Person (Online) · из тайника игрока в сети",
-    };
     egui::ComboBox::from_id_salt("trade-mode")
         .width(width)
-        .selected_text(label(*choice))
+        .truncate()
+        .selected_text(choice.label())
         .show_ui(ui, |ui| {
-            for mode in [TradeMode::InstantBuyout, TradeMode::InPerson] {
-                ui.selectable_value(choice, mode, label(mode))
-                    .on_hover_text(tip(mode));
+            for mode in TradeMode::ALL {
+                ui.selectable_value(choice, mode, mode.label());
             }
-        })
-        .response
-        .on_hover_text(tip(*choice));
+        });
     old != *choice
 }
 
@@ -194,9 +185,10 @@ impl CurrencyIcons {
         }
     }
 
-    pub fn price(&self, ui: &mut Ui, amount: f64, currency: &str, color: Color) {
+    pub fn price(&self, ui: &mut Ui, price: &Price, color: Color) {
         const SIZE: f32 = 20.;
-        let value = bold(amount.to_string(), SIZE, color);
+        let value = bold(price.amount.to_string(), SIZE, color);
+        let currency = price.currency.as_str();
         let index = self.labels.binary_search_by_key(&currency, |&(id, _)| id);
         if let Ok(index) = index {
             let width = 1. / self.labels.len() as f32;
@@ -210,8 +202,14 @@ impl CurrencyIcons {
             let rect = cell.translate(egui::vec2(0., 1.5));
             ui.painter()
                 .image(self.texture.id(), rect, uv, Color::WHITE);
-            response.on_hover_text(self.labels[index].1);
-            ui.label(value);
+            response.union(ui.label(value)).on_hover_ui(|ui| {
+                ui.label(self.labels[index].1);
+                if currency != "exalted"
+                    && let Some(total) = price.exalted
+                {
+                    ui.label(format!("≈ {total:.2} Exalted Orb"));
+                }
+            });
         } else {
             // Trade can introduce new currencies between releases.
             ui.label(value);

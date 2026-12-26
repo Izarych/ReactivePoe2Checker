@@ -11,7 +11,12 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::{DataExchange::*, Memory::*, Threading::*},
-    UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Accessibility::*,
+        Input::KeyboardAndMouse::*,
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::*,
+    },
 };
 
 pub enum Action {
@@ -30,7 +35,43 @@ pub struct Window {
     pub tx: Sender<Action>,
 }
 
+// Make the custom header a native title bar. Store only its physical size in
+// the subclass data so the handler never borrows egui state during a move.
+unsafe extern "system" fn caption_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    size: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(caption_proc), id);
+        }
+        let hit = DefSubclassProc(hwnd, msg, wparam, lparam);
+        if msg == WM_NCHITTEST && hit == HTCLIENT as LRESULT {
+            let mut point = POINT {
+                x: lparam as i16 as i32,
+                y: (lparam >> 16) as i16 as i32,
+            };
+            if ScreenToClient(hwnd, &mut point) != 0
+                && (0..(size & 0xffff) as i32).contains(&point.x)
+                && (0..(size >> 16) as i32).contains(&point.y)
+            {
+                return HTCAPTION as LRESULT;
+            }
+        }
+        hit
+    }
+}
+
 impl Window {
+    pub fn set_caption(&self, width: u16, height: u16) -> bool {
+        let size = width as usize | ((height as usize) << 16);
+        unsafe { SetWindowSubclass(self.handle as HWND, Some(caption_proc), 1, size) != 0 }
+    }
+
     pub fn send(&self, action: Action) {
         let background = matches!(action, Action::Checked(_));
         let available = matches!(action, Action::Checked(Ok(Some(_))));

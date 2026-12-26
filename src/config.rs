@@ -12,16 +12,40 @@ pub enum Theme {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TradeMode {
+    Available,
     #[default]
     InstantBuyout,
+    OnlineLeague,
     InPerson,
+    Any,
 }
 
 impl TradeMode {
+    pub const ALL: [Self; 5] = [
+        Self::Available,
+        Self::InstantBuyout,
+        Self::OnlineLeague,
+        Self::InPerson,
+        Self::Any,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Instant Buyout and In Person",
+            Self::InstantBuyout => "Instant Buyout",
+            Self::OnlineLeague => "In Person (Online in League)",
+            Self::InPerson => "In Person (Online)",
+            Self::Any => "Any",
+        }
+    }
+
     pub fn status(self) -> &'static str {
         match self {
+            Self::Available => "available",
             Self::InstantBuyout => "securable",
+            Self::OnlineLeague => "onlineleague",
             Self::InPerson => "online",
+            Self::Any => "any",
         }
     }
 }

@@ -1,4 +1,5 @@
 //! One explicit search fetches at most one page of ten listings.
+use crate::scout::{RateCache, Rates};
 use chrono::{DateTime, Utc};
 use eframe::egui;
 use reqwest::{
@@ -29,6 +30,7 @@ struct Page {
 }
 #[derive(Deserialize)]
 struct Hit {
+    id: String,
     listing: Listing,
 }
 #[derive(Deserialize)]
@@ -41,6 +43,8 @@ struct Listing {
 pub struct Price {
     pub amount: f64,
     pub currency: String,
+    #[serde(skip)]
+    pub exalted: Option<f64>,
     #[serde(skip)]
     pub indexed: Option<DateTime<Utc>>,
 }
@@ -59,28 +63,16 @@ impl Sort {
             Self::Newest => json!({"indexed": "desc"}),
         }
     }
-
-    fn compare(self, a: &Price, b: &Price) -> std::cmp::Ordering {
-        let newest = b.indexed.cmp(&a.indexed);
-        if self == Self::Newest {
-            return newest;
-        }
-        let tier = |currency: &str| match currency {
-            "exalted" => 0,
-            "chaos" => 1,
-            "divine" => 2,
-            _ => 3,
-        };
-        tier(&a.currency)
-            .cmp(&tier(&b.currency))
-            .then_with(|| a.currency.cmp(&b.currency))
-            .then_with(|| a.amount.total_cmp(&b.amount))
-            .then(newest)
-    }
 }
 
 impl Page {
-    fn prices(self, sort: Sort) -> Vec<Price> {
+    fn prices(mut self, sort: Sort, ids: &[String], rates: &Rates) -> Vec<Price> {
+        // Keep the search ranking even if /fetch returns rows in a different order.
+        self.result.sort_by_key(|row| {
+            row.as_ref()
+                .and_then(|hit| ids.iter().position(|id| id == &hit.id))
+                .unwrap_or(usize::MAX)
+        });
         let mut prices: Vec<_> = self
             .result
             .into_iter()
@@ -88,10 +80,30 @@ impl Page {
             .filter_map(|hit| {
                 let mut price = hit.listing.price?;
                 price.indexed = hit.listing.indexed.and_then(|date| date.parse().ok());
+                price.exalted = rates
+                    .get(&price.currency)
+                    .map(|rate| price.amount * rate)
+                    .filter(|value| value.is_finite());
                 Some(price)
             })
             .collect();
-        prices.sort_by(|a, b| sort.compare(a, b));
+        let newest = |a: &Price, b: &Price| b.indexed.cmp(&a.indexed);
+        if sort == Sort::Newest {
+            prices.sort_by(newest);
+        } else if prices.iter().all(|p| p.exalted.is_some()) {
+            prices.sort_by(|a, b| {
+                a.exalted
+                    .unwrap()
+                    .total_cmp(&b.exalted.unwrap())
+                    .then_with(|| newest(a, b))
+            });
+        } else if prices
+            .windows(2)
+            .all(|pair| pair[0].currency == pair[1].currency)
+        {
+            prices.sort_by(|a, b| a.amount.total_cmp(&b.amount).then_with(|| newest(a, b)));
+        }
+        // For mixed currencies with missing quotes, keep Trade's price order.
         prices
     }
 }
@@ -130,17 +142,13 @@ pub struct Results {
 }
 
 impl Results {
-    pub fn median_exalted(&self, divine: Option<f64>) -> Option<f64> {
+    pub fn median_exalted(&self) -> Option<f64> {
         let mut values = self
             .prices
             .iter()
-            .filter_map(|price| match price.currency.as_str() {
-                "exalted" => Some(price.amount),
-                "divine" => divine.map(|rate| price.amount * rate),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if values.len() < 3 || values.len() != self.prices.len() {
+            .map(|price| price.exalted)
+            .collect::<Option<Vec<_>>>()?;
+        if values.len() < 3 {
             return None;
         }
         values.sort_unstable_by(f64::total_cmp);
@@ -177,6 +185,7 @@ impl Search {
         let (reply, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let client = crate::scout::client();
+            let mut rates = RateCache::default();
             let mut next = Instant::now();
             let mut cache: Option<(Request, Instant, Results)> = None;
             while let Ok((id, request)) = jobs.recv() {
@@ -195,7 +204,7 @@ impl Search {
                     // blocking the UI or requiring another click.
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
                     next = Instant::now() + SEARCH_INTERVAL;
-                    let result = fetch(client, &request, &mut next);
+                    let result = fetch(client, &request, &mut next, &mut rates);
                     if let Ok(values) = &result {
                         cache = Some((request, Instant::now(), values.clone()));
                     }
@@ -284,7 +293,12 @@ fn checked(result: reqwest::Result<Response>, next: &mut Instant) -> Result<Resp
     }
 }
 
-fn fetch(client: &Client, request: &Request, next: &mut Instant) -> Result<Results, String> {
+fn fetch(
+    client: &Client,
+    request: &Request,
+    next: &mut Instant,
+    rates: &mut RateCache,
+) -> Result<Results, String> {
     let mut url = Url::parse(API).unwrap();
     url.path_segments_mut()
         .unwrap()
@@ -303,24 +317,19 @@ fn fetch(client: &Client, request: &Request, next: &mut Instant) -> Result<Resul
     if found.result.is_empty() {
         return Ok(rows);
     }
-    let ids = found
-        .result
-        .into_iter()
-        .take(10)
-        .collect::<Vec<_>>()
-        .join(",");
+    let ids = &found.result[..found.result.len().min(10)];
     let mut url = Url::parse(API).unwrap();
     url.path_segments_mut()
         .unwrap()
         .pop_if_empty()
-        .extend(["fetch", &ids]);
+        .extend(["fetch", &ids.join(",")]);
     url.query_pairs_mut()
         .append_pair("query", &found.id)
         .append_pair("realm", "poe2");
     let page: Page = checked(client.get(url).send(), next)?
         .json()
         .map_err(|_| "Не удалось получить цены")?;
-    rows.prices = page.prices(request.sort);
+    rows.prices = page.prices(request.sort, ids, rates.get(client, &request.league));
     Ok(rows)
 }
 
@@ -329,26 +338,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn comparable_prices_have_one_unit() {
-        let mut result = Results {
-            id: String::new(),
-            total: 3,
-            prices: vec![],
-        };
-        for (amount, currency) in [(1., "divine"), (100., "exalted"), (10., "exalted")] {
-            result.prices.push(Price {
-                amount,
-                currency: currency.into(),
-                indexed: None,
-            });
-        }
-        assert_eq!(result.median_exalted(Some(350.)), Some(100.));
-        assert_eq!(result.median_exalted(None), None);
-    }
-
-    #[test]
     fn newest_first_even_with_offsets_and_missing_timestamps() {
-        let hit = |amount, indexed: Option<&str>| json!({"listing":{"price":{"amount":amount,"currency":"divine"}, "indexed":indexed}});
+        let hit = |amount, indexed: Option<&str>| json!({"id":"test", "listing":{"price":{"amount":amount,"currency":"divine"}, "indexed":indexed}});
         let page: Page = serde_json::from_value(json!({"result":[
             hit(1, Some("2026-12-26T14:00:00+03:00")),
             hit(2, None),
@@ -356,11 +347,11 @@ mod tests {
             hit(3, Some("2026-12-26T11:01:00Z")),
             hit(4, Some("invalid")),
             hit(5, Some("2026-12-26T06:00:30-05:00")),
-            {"listing":{"price":null}}
+            {"id":"gone", "listing":{"price":null}}
         ]}))
         .unwrap();
         assert_eq!(Sort::Newest.trade(), json!({"indexed":"desc"}));
-        let prices = page.prices(Sort::Newest);
+        let prices = page.prices(Sort::Newest, &[], &Rates::new());
         assert_eq!(
             prices.iter().map(|p| p.amount).collect::<Vec<_>>(),
             [3., 5., 1., 2., 4.]
@@ -368,21 +359,26 @@ mod tests {
     }
 
     #[test]
-    fn cheapest_groups_currencies_then_amount_then_newest() {
+    fn cheapest_and_median_use_the_same_league_rates() {
         let hit = |currency: &str, amount: f64, minute: u8| {
-            json!({"listing":{
+            json!({"id":minute.to_string(), "listing":{
                 "price":{"amount":amount,"currency":currency},
                 "indexed":format!("2026-12-26T14:{minute:02}:00Z")
             }})
         };
         let page: Page = serde_json::from_value(json!({"result":[
-            hit("divine", 1., 5), hit("chaos", 2., 3), hit("exalted", 20., 1),
+            hit("divine", 1., 5), hit("chaos", 2., 3), hit("exalted", 40., 1),
             hit("exalted", 2., 2), hit("chaos", 1., 6), hit("exalted", 2., 4),
-            hit("divine", 0.5, 7)
+            hit("divine", 0.1, 7)
         ]}))
         .unwrap();
         assert_eq!(Sort::default().trade(), json!({"price":"asc"}));
-        let prices = page.prices(Sort::default());
+        let rates = Rates::from([
+            ("exalted".into(), 1.),
+            ("chaos".into(), 15.),
+            ("divine".into(), 350.),
+        ]);
+        let prices = page.prices(Sort::default(), &[], &rates);
         let rows: Vec<_> = prices
             .iter()
             .map(|p| (p.currency.as_str(), p.amount))
@@ -392,14 +388,74 @@ mod tests {
             [
                 ("exalted", 2.),
                 ("exalted", 2.),
-                ("exalted", 20.),
                 ("chaos", 1.),
                 ("chaos", 2.),
-                ("divine", 0.5),
+                ("divine", 0.1),
+                ("exalted", 40.),
                 ("divine", 1.)
             ]
         );
         assert!(prices[0].indexed > prices[1].indexed);
+        let result = Results {
+            id: String::new(),
+            total: prices.len(),
+            prices,
+        };
+        assert_eq!(result.median_exalted(), Some(30.));
+    }
+
+    #[test]
+    fn changing_league_rates_can_reverse_the_order() {
+        let hits = json!({"result":[
+            {"id":"a","listing":{"price":{"amount":40,"currency":"exalted"}}},
+            {"id":"b","listing":{"price":{"amount":1,"currency":"chaos"}}},
+            {"id":"c","listing":{"price":{"amount":5,"currency":"vaal"}}}
+        ]});
+        for (chaos, order) in [
+            (15.68, ["chaos", "vaal", "exalted"]),
+            (45., ["vaal", "exalted", "chaos"]),
+        ] {
+            let rates = Rates::from([
+                ("exalted".into(), 1.),
+                ("chaos".into(), chaos),
+                ("vaal".into(), 6.),
+            ]);
+            let page: Page = serde_json::from_value(hits.clone()).unwrap();
+            let prices = page.prices(Sort::default(), &[], &rates);
+            assert_eq!(
+                prices
+                    .iter()
+                    .map(|p| p.currency.as_str())
+                    .collect::<Vec<_>>(),
+                order
+            );
+        }
+    }
+
+    #[test]
+    fn missing_rates_preserve_trade_ranking_and_skip_median() {
+        let page: Page = serde_json::from_value(json!({"result":[
+            {"id":"b","listing":{"price":{"amount":40,"currency":"exalted"}}},
+            {"id":"c","listing":{"price":{"amount":1,"currency":"divine"}}},
+            {"id":"a","listing":{"price":{"amount":1,"currency":"unknown"}}}
+        ]}))
+        .unwrap();
+        let ids = ["a".into(), "b".into(), "c".into()];
+        let rates = Rates::from([("exalted".into(), 1.), ("divine".into(), 350.)]);
+        let prices = page.prices(Sort::Cheapest, &ids, &rates);
+        assert_eq!(
+            prices
+                .iter()
+                .map(|p| p.currency.as_str())
+                .collect::<Vec<_>>(),
+            ["unknown", "exalted", "divine"]
+        );
+        let result = Results {
+            id: String::new(),
+            total: prices.len(),
+            prices,
+        };
+        assert_eq!(result.median_exalted(), None);
     }
 
     #[test]
@@ -451,12 +507,18 @@ mod tests {
             filters: trade::query(&item, true, Currency::ExaltedDivine, TradeMode::default()),
             sort: Sort::default(),
         };
-        let result = fetch(&crate::scout::client().unwrap(), &req, &mut Instant::now()).unwrap();
+        let result = fetch(
+            &crate::scout::client().unwrap(),
+            &req,
+            &mut Instant::now(),
+            &mut RateCache::default(),
+        )
+        .unwrap();
         println!("{} matches, {:?}", result.total, result.prices);
         assert!(
             result
                 .prices
-                .is_sorted_by(|a, b| req.sort.compare(a, b).is_le())
+                .is_sorted_by(|a, b| a.exalted.unwrap() <= b.exalted.unwrap())
         );
         assert!(
             result

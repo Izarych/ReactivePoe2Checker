@@ -10,6 +10,68 @@ use std::{
 const LEAGUES: &str = "https://api.poe2scout.com/poe2/Leagues";
 const TTL: Duration = Duration::from_secs(300);
 
+pub type Rates = HashMap<String, f64>;
+
+#[derive(Default)]
+pub struct RateCache {
+    entries: HashMap<String, (Instant, Rates)>,
+}
+
+impl RateCache {
+    /// Called by the search worker. A Scout outage must not prevent Trade results.
+    pub fn get(&mut self, client: &Client, league: &str) -> &Rates {
+        self.entries.retain(|_, (until, _)| *until > Instant::now());
+        &self
+            .entries
+            .entry(league.to_owned())
+            .or_insert_with(|| {
+                let (mut rates, ttl) = match currency_rates(client, league) {
+                    Ok(rates) => (rates, TTL),
+                    Err(_) => (Rates::new(), Duration::from_secs(30)),
+                };
+                rates.insert("exalted".into(), 1.);
+                (Instant::now() + ttl, rates)
+            })
+            .1
+    }
+}
+
+fn currency_rates(client: &Client, league: &str) -> reqwest::Result<Rates> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Category {
+        items: Vec<Quote>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Quote {
+        api_id: String,
+        current_price: Option<f64>,
+    }
+    let mut url = Url::parse(LEAGUES).unwrap();
+    url.path_segments_mut()
+        .unwrap()
+        .extend([league, "Currencies", "ByCategory"]);
+    url.query_pairs_mut()
+        .append_pair("category", "currency")
+        .append_pair("perPage", "100")
+        .append_pair("referenceCurrency", "exalted");
+    let page = client
+        .get(url)
+        .timeout(Duration::from_secs(3))
+        .send()?
+        .error_for_status()?
+        .json::<Category>()?;
+    Ok(page
+        .items
+        .into_iter()
+        .filter_map(|row| {
+            let value = row.current_price.filter(|v| v.is_finite() && *v > 0.)?;
+            Some((row.api_id, value))
+        })
+        .collect())
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "PascalCase")]
 pub struct League {
@@ -138,6 +200,9 @@ mod tests {
         let client = client().unwrap();
         let all = leagues(&client).unwrap();
         let league = &all[0];
+        let rates = currency_rates(&client, &league.value).unwrap();
+        assert_eq!(rates["exalted"], 1.);
+        assert!(rates["divine"] > 0. && rates["chaos"] > 0.);
         for id in [22, 291] {
             let value = price(&client, &Key(league.value.clone(), id)).unwrap();
             println!(

@@ -71,6 +71,20 @@ mod tests {
     use std::io::Read;
 
     #[test]
+    fn all_trade_statuses_round_trip_in_display_order() {
+        let item = Parser::default()
+            .parse(include_str!("../examples/ring.txt"))
+            .unwrap();
+        let expected = ["available", "securable", "onlineleague", "online", "any"];
+        for (mode, status) in TradeMode::ALL.into_iter().zip(expected) {
+            let saved = serde_json::to_string(&mode).unwrap();
+            let restored = serde_json::from_str::<TradeMode>(&saved).unwrap();
+            let filters = query(&item, true, Currency::Equivalent, restored);
+            assert_eq!(filters["status"]["option"], status);
+        }
+    }
+
+    #[test]
     fn link_round_trips_only_selected_mods() {
         let mut item = Parser::default()
             .parse(include_str!("../examples/ring.txt"))

@@ -29,6 +29,7 @@ enum UpdateCheck {
 
 pub struct Checker {
     window: Window,
+    caption: (u16, u16),
     actions: mpsc::Receiver<Action>,
     _tray: tray_icon::TrayIcon,
     logo: egui::TextureHandle,
@@ -137,6 +138,7 @@ impl Checker {
         platform::listen(window.clone(), bindings.clone());
         let mut app = Self {
             window,
+            caption: (0, 0),
             actions,
             _tray: tray,
             logo,
@@ -421,22 +423,29 @@ impl Checker {
         });
     }
 
-    fn title(&mut self, ui: &mut Ui, p: Palette) {
+    fn title(&mut self, ui: &mut Ui, p: Palette) -> f32 {
         ui.horizontal(|ui| {
-            ui.image((self.logo.id(), vec2(34.,34.)));
-            let title = ui.add(egui::Label::new(bold("Reactive",19.,TEXT)).sense(Sense::drag()));
-            if title.drag_started() { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
-            ui.label(bold("POE 2",11.,p.accent));
+            ui.image((self.logo.id(), vec2(34., 34.)));
+            ui.label(bold("Reactive", 19., TEXT));
+            ui.label(bold("POE 2", 11., p.accent));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(egui::Button::new(RichText::new("×").size(20.)).frame(false)).on_hover_text("Скрыть · Esc").clicked() { self.window.hide(); }
+                let close = ui.add(egui::Button::new(RichText::new("×").size(20.)).frame(false))
+                    .on_hover_text("Скрыть · Esc");
+                if close.clicked() {
+                    self.window.hide();
+                }
                 if self.item.is_some() {
                     let label = if self.release.is_some() { "Настройки · Обновление" } else { "Настройки" };
-                    if ui.button(label).clicked() { self.item = None; }
+                    let settings = ui.button(label);
+                    if settings.clicked() { self.item = None; }
+                    settings.rect.left()
                 } else {
-                    ui.label(hint(format!("v{}", update::VERSION))).on_hover_text("This product isn't affiliated with or endorsed by Grinding Gear Games in any way.");
+                    let version = ui.label(hint(format!("v{}", update::VERSION)))
+                        .on_hover_text("This product isn't affiliated with or endorsed by Grinding Gear Games in any way.");
+                    version.rect.left()
                 }
-            });
-        });
+            }).inner
+        }).inner
     }
 
     fn settings_ui(&mut self, ui: &mut Ui, p: Palette) {
@@ -590,11 +599,11 @@ impl Checker {
             .find(|l| l.value == league && l.base_currency_api_id == "exalted")
             .and_then(|l| l.divine_price);
         let (price, tip) = if let State::Done(rows) = &self.search.state
-            && let Some(median) = rows.median_exalted(div)
+            && let Some(median) = rows.median_exalted()
         {
             (
                 median,
-                format!("Медиана первых {} предложений", rows.prices.len()),
+                format!("Медиана цен · объявлений: {}", rows.prices.len()),
             )
         } else if item.scout.is_some() {
             match &self.quote {
@@ -664,6 +673,7 @@ impl Checker {
         });
         let item = self.item.as_mut().unwrap();
         let mut stats_changed = false;
+        let mut filters_changed = false;
         let mut relax = false;
         ui.horizontal(|ui| {
             ui.label(bold("Свойства", 15., TEXT));
@@ -679,11 +689,29 @@ impl Checker {
                 item.stats.iter_mut().for_each(|s| s.selected = false);
                 stats_changed = true;
             }
+            if item.category.is_some() {
+                let label = if self.exact_base {
+                    "Точная база"
+                } else {
+                    "Весь класс"
+                };
+                if ui
+                    .small_button(label)
+                    .on_hover_text("Переключить поиск между базой и классом предмета")
+                    .clicked()
+                {
+                    self.exact_base = !self.exact_base;
+                    filters_changed = true;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(hint("Минимум"));
                 if !item.unmatched.is_empty() {
-                    ui.label(hint(format!("Вне фильтров: {}", item.unmatched.len())))
-                        .on_hover_text(item.unmatched.join("\n"));
+                    ui.add(
+                        egui::Label::new(hint(format!("Вне фильтров: {}", item.unmatched.len())))
+                            .truncate(),
+                    )
+                    .on_hover_text(item.unmatched.join("\n"));
                 }
             });
         });
@@ -705,27 +733,12 @@ impl Checker {
                     ui.label(hint("Поиск по названию"));
                 }
             });
-        let mut filters_changed = false;
         ui.horizontal(|ui| {
-            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().button_padding.x = 6.;
             ui.spacing_mut().item_spacing.x = 6.;
             ui.spacing_mut().interact_size.y = 31.;
-            if item.category.is_some() {
-                let base_text = if self.exact_base {
-                    "Точная база"
-                } else {
-                    "Весь класс"
-                };
-                if ui
-                    .button(base_text)
-                    .on_hover_text("Переключить поиск между базой и классом предмета")
-                    .clicked()
-                {
-                    self.exact_base = !self.exact_base;
-                    filters_changed = true;
-                }
-            }
-            filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, 134.);
+            let width = (ui.available_width() - 6.) * 0.53;
+            filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, width);
             filters_changed |= currency(ui, &mut self.currency, ui.available_width());
         });
         let mut run = false;
@@ -916,20 +929,14 @@ fn listings_ui(
                 ui.label(bold("Предложения", 15., TEXT));
                 ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (label, tip, next) = match sort {
-                        Sort::Cheapest => (
-                            "Сначала дешёвые",
-                            "Найти самые свежие предложения",
-                            Sort::Newest,
-                        ),
-                        Sort::Newest => (
-                            "Сначала новые",
-                            "Найти самые дешёвые предложения",
-                            Sort::Cheapest,
-                        ),
-                    };
-                    if ui.small_button(label).on_hover_text(tip).clicked() {
-                        *sort = next;
+                    for (order, label, tip) in [
+                        (Sort::Newest, "По времени", "Сначала новые"),
+                        (Sort::Cheapest, "По цене", "Сначала дешёвые"),
+                    ] {
+                        let button = egui::Button::new(label).small().selected(*sort == order);
+                        if ui.add(button).on_hover_text(tip).clicked() {
+                            *sort = order;
+                        }
                     }
                 });
             });
@@ -953,7 +960,7 @@ fn listings_ui(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    icons.price(ui, price.amount, &price.currency, p.accent);
+                                    icons.price(ui, price, p.accent);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         listing_time(ui, price, now);
                                     });
@@ -1009,9 +1016,17 @@ impl eframe::App for Checker {
             self.inspect(&text);
         }
         let p = self.draft.theme.palette();
-        egui::TopBottomPanel::top("title")
+        let title = egui::TopBottomPanel::top("title")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(12))
             .show(ctx, |ui| self.title(ui, p));
+        let scale = ctx.pixels_per_point();
+        let caption = (
+            (title.inner * scale).round() as u16,
+            (title.response.rect.bottom() * scale).round() as u16,
+        );
+        if self.caption != caption && self.window.set_caption(caption.0, caption.1) {
+            self.caption = caption;
+        }
         if self.item.is_none() && !self.choosing_league && !self.installing {
             egui::TopBottomPanel::bottom("footer")
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(16))
