@@ -31,9 +31,7 @@ try {
     if ($LASTEXITCODE) { throw 'Icon update failed' }
     Copy-Item 'market\*.gz','market\index.json' 'dist\market'
     Copy-Item 'data\NOTICE.txt' 'dist'
-    python tools\package.py
-    if ($LASTEXITCODE) { throw 'Packaging failed' }
-    Write-Host "Built $PSScriptRoot\dist\ReactivePoe2Checker.exe"
+    & "$PSScriptRoot\tools\installer.ps1"
 } finally {
     $env:PATH = $savedPath
     Pop-Location

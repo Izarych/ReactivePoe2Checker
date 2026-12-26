@@ -958,7 +958,7 @@ impl eframe::App for Checker {
                         ui.add_space(16.);
                         ui.spinner();
                         ui.label(bold("Загружаем обновление…", 19., TEXT));
-                        ui.label(hint("После проверки приложение перезапустится"));
+                        ui.label(hint("Установщик обновит программу и запустит её снова"));
                     });
                 } else if self.choosing_league {
                     egui::ScrollArea::vertical()

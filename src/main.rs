@@ -14,19 +14,14 @@ mod ui;
 mod update;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let first = args.next();
-    if first.as_deref() == Some("--updated")
-        && let Some(pid) = args.next().and_then(|a| a.parse().ok())
-    {
-        update::after_restart(pid);
-    }
+    let first = std::env::args().nth(1);
     let Some(_instance) = platform::Instance::acquire() else {
         platform::message(
             "Reactive PoE2 Checker уже запущен. Откройте настройки через значок в трее.",
         );
         return;
     };
+    update::cleanup(first.as_deref() == Some("--updated"));
     let settings = config::Settings::load();
     let demo = first.as_deref() == Some("--demo");
     let show = demo || !matches!(&settings, Ok(Some(s)) if s.has_league());

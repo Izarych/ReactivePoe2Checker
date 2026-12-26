@@ -6,7 +6,7 @@
 
 Легковесный оверлей для Path of Exile 2 с проверкой стоимости предметов и настраиваемыми горячими клавишами.
 
-**[Скачать последнюю версию](https://github.com/Izarych/ReactivePoe2Checker/releases/latest)**
+**[Скачать установщик для Windows x64](https://github.com/Izarych/ReactivePoe2Checker/releases/latest/download/ReactivePoe2Checker-Setup.exe)**
 
 ## Возможности
 
@@ -33,12 +33,11 @@
 
 ## Установка
 
-1. Скачайте ZIP-архив из [Releases](https://github.com/Izarych/ReactivePoe2Checker/releases/latest).
-2. Распакуйте его в удобную папку.
-3. Запустите `ReactivePoe2Checker.exe`.
-4. Выберите игровую лигу.
+1. Скачайте и запустите [ReactivePoe2Checker-Setup.exe](https://github.com/Izarych/ReactivePoe2Checker/releases/latest/download/ReactivePoe2Checker-Setup.exe).
+2. Следуйте подсказкам установщика. Права администратора не нужны.
+3. Запустите приложение и выберите игровую лигу.
 
-Приложение работает в системном трее. Для открытия настроек нажмите на иконку корги.
+Приложение работает в системном трее. Нажмите на корги, чтобы открыть настройки. Когда появится новая версия, нажмите **Обновить**. Программа запустит установщик, сохранит настройки и перезапустится.
 
 ## Горячие клавиши
 
