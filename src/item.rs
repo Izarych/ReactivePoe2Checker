@@ -20,6 +20,12 @@ static LANGUAGES: LazyLock<Vec<Labels>> =
     LazyLock::new(|| serde_json::from_str(include_str!("../data/languages.json")).unwrap());
 static NUMBER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[+-]?[0-9]+(?:[.,][0-9]+)?").unwrap());
+// Advanced descriptions attach the possible roll to each actual value,
+// e.g. "Adds 20(16-20) to 29(25-31) Cold damage to Attacks".
+static ROLL_RANGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"([0-9])[(（][+-]?[0-9]+(?:[.,][0-9]+)?\s*[-–—]\s*[+-]?[0-9]+(?:[.,][0-9]+)?[)）]")
+        .unwrap()
+});
 
 #[derive(Deserialize)]
 struct Entry(String, String, Option<u32>, Option<String>); // Name, base, Scout ID, category
@@ -124,7 +130,24 @@ fn values(line: &str) -> Vec<f64> {
         .collect()
 }
 
-fn modifier(line: &str, dict: &Dictionary, equipment: bool) -> Option<Stat> {
+fn modifier_kind(header: &str) -> &'static str {
+    let prefix = header.split(['"', '(', '—']).next().unwrap_or_default();
+    for word in prefix.split_whitespace() {
+        match word {
+            "Implicit" => return "implicit",
+            "Enchant" | "Enchantment" => return "enchant",
+            "Rune" => return "rune",
+            "Desecrated" => return "desecrated",
+            "Fractured" => return "fractured",
+            "Crafted" => return "crafted",
+            "Sanctum" => return "sanctum",
+            _ => {}
+        }
+    }
+    "explicit"
+}
+
+fn modifier(line: &str, dict: &Dictionary, equipment: bool, header_kind: &str) -> Option<Stat> {
     let (text, kind) = line
         .rsplit_once(" (")
         .and_then(|(text, suffix)| Some((text, suffix.strip_suffix(')')?)))
@@ -140,10 +163,10 @@ fn modifier(line: &str, dict: &Dictionary, equipment: bool) -> Option<Stat> {
                     | "sanctum"
             )
         })
-        .unwrap_or((line, "explicit"));
+        .unwrap_or((line, header_kind));
     let template = NUMBER.replace_all(text, "#");
     let choices = dict.1.get(template.as_ref()).or_else(|| dict.1.get(text))?;
-    let Template(id, weight, _) = choices
+    let Template(id, weight, local) = choices
         .iter()
         .filter(|t| t.0.split_once('.').is_some_and(|(k, _)| k == kind))
         .max_by_key(|t| t.2 == equipment)?;
@@ -155,10 +178,17 @@ fn modifier(line: &str, dict: &Dictionary, equipment: bool) -> Option<Stat> {
     };
     let priority = if kind == "implicit" || kind == "rune" {
         0
+    } else if *local && *weight == 65 {
+        // Prefer elemental resistances to a tied local defence roll.
+        60
     } else {
         *weight
     };
-    Some(Stat::new(line, id, value, priority))
+    let mut stat = Stat::new(line, id, value, priority);
+    if kind != "explicit" && line == text {
+        stat.label = format!("{line} ({kind})");
+    }
+    Some(stat)
 }
 
 impl Parser {
@@ -241,10 +271,18 @@ impl Parser {
             class.starts_with("weapon.")
                 || (class.starts_with("armour.") && class != "armour.quiver")
         });
-        for &line in body {
-            if line.starts_with("--------") || line.starts_with('{') {
+        let mut kind = "explicit";
+        for &raw in body {
+            if raw.starts_with("--------") {
+                kind = "explicit";
                 continue;
             }
+            if raw.starts_with('{') {
+                kind = modifier_kind(raw);
+                continue;
+            }
+            let cleaned = ROLL_RANGE.replace_all(raw, "$1");
+            let line = cleaned.as_ref();
             if let Some((key, raw)) = property(line) {
                 let field = if key == labels.ilvl {
                     "type_filters.ilvl"
@@ -274,7 +312,7 @@ impl Parser {
                 }
                 continue;
             }
-            if let Some(stat) = modifier(line, dict, equipment) {
+            if let Some(stat) = modifier(line, dict, equipment, kind) {
                 if !item.stats.iter().any(|s| s.id == stat.id) {
                     item.stats.push(stat);
                 }
@@ -282,7 +320,11 @@ impl Parser {
                 item.unmatched.push(line.into());
             }
         }
-        item.stats.sort_by_key(|s| s.id == "type_filters.ilvl");
+        item.stats.sort_by_key(|s| match s.id.as_str() {
+            "type_filters.ilvl" => 2,
+            "type_filters.quality" => 1,
+            _ => 0,
+        });
         item.select_best();
         Ok(item)
     }
@@ -291,6 +333,76 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advanced_gloves_keep_values_and_pick_life_and_resistances() {
+        let input = "Item Class: Gloves\r\nRarity: Rare\r\nTest Talons\r\nHardened Bracers\r\n--------\r\n\
+            Evasion Rating: 343 (augmented)\r\n--------\r\nItem Level: 82\r\n--------\r\n\
+            { Prefix Modifier (Tier: 2) }\n+119(110-125) to Evasion Rating\r\n\
+            { Prefix Modifier (Tier: 3) }\n41(39-42)% increased Evasion Rating\r\n\
+            { Prefix Modifier (Tier: 1) — Life }\n+144(140-159) to maximum Life\r\n\
+            { Suffix Modifier (Tier: 2) }\n+35(31-35) to Dexterity\r\n\
+            { Suffix Modifier (Tier: 5) }\n+23(21-25)% to Fire Resistance\r\n\
+            { Suffix Modifier (Tier: 2) }\n+40(36-40)% to Cold Resistance\r\n\
+            --------\r\nNote: ~price 1 divine";
+        let item = Parser::default().parse(input).unwrap();
+        assert!(item.unmatched.is_empty());
+        assert_eq!(item.stats.len(), 7);
+        assert_eq!(item.stats[0].id, "explicit.stat_53045048");
+        assert_eq!(item.stats[1].id, "explicit.stat_124859000");
+        assert_eq!(item.stats[1].label, "41% increased Evasion Rating");
+        assert_eq!(
+            item.stats
+                .iter()
+                .filter(|s| s.selected)
+                .map(|s| s.min.unwrap())
+                .collect::<Vec<_>>(),
+            [144., 23., 40.]
+        );
+        assert_eq!(item.original, input);
+    }
+
+    #[test]
+    fn advanced_headers_and_multiple_ranges_are_not_rolls() {
+        let item = Parser::default().parse("Rarity: Rare\nTest\nGold Ring\n--------\n\
+            { Implicit Modifier }\n13(6-15)% increased Rarity of Items found\n--------\n\
+            { Fractured Prefix Modifier (Tier: 1) }\nAdds 29(25-29) to 37(37-45) Fire damage to Attacks\n\
+            { Desecrated Prefix Modifier (Tier: 1) }\n+157(140-159) to maximum Life\n\
+            { Crafted Suffix Modifier (Tier: 1) }\n15(15-18)% increased Rarity of Items found\n\
+            { Suffix Modifier (Tier: 3) }\n+29(26-30)% to Cold Resistance").unwrap();
+        assert!(item.unmatched.is_empty());
+        assert_eq!(item.stats[0].id, "implicit.stat_3917489142");
+        assert!(!item.stats[0].selected);
+        assert_eq!(item.stats[1].id, "fractured.stat_1573130764");
+        assert_eq!(item.stats[1].min, Some(33.));
+        assert_eq!(item.stats[2].id, "desecrated.stat_3299347043");
+        assert_eq!(item.stats[2].min, Some(157.));
+        assert_eq!(item.stats[3].id, "crafted.stat_3917489142");
+        assert_eq!(item.stats[4].id, "explicit.stat_4220027924");
+        assert_eq!(
+            ROLL_RANGE.replace_all("1.5(1.0-2.0)% (implicit)", "$1"),
+            "1.5% (implicit)"
+        );
+    }
+
+    #[test]
+    fn hybrid_modifiers_keep_their_header_until_the_next_modifier() {
+        let item = Parser::default().parse("Item Class: Boots\r\nRarity: Rare\r\nTest\r\nFortress Sabatons\r\n--------\r\n\
+            +18% to Lightning Resistance (rune)\r\n--------\r\n\
+            { Prefix Modifier \"Warlord's\" (Tier: 1) }\n39(39-42)% increased Armour and Evasion\n+124(95-136) to Stun Threshold\r\n\
+            { Crafted Prefix Modifier \"Rotund\" (Tier: 3) — Life }\n+102(100-119) to maximum Life\r\n\
+            { Fractured Suffix Modifier (Tier: 4) }\n+30(26-30)% to Fire Resistance\r\n\
+            --------\r\n+21(21-25)% to Lightning Resistance").unwrap();
+        assert!(item.unmatched.is_empty());
+        assert_eq!(item.stats.len(), 6);
+        assert!(!item.stats[0].selected);
+        assert_eq!(item.stats[1].id, "explicit.stat_2451402625");
+        assert_eq!(item.stats[2].id, "explicit.stat_915769802");
+        assert_eq!(item.stats[2].min, Some(124.));
+        assert_eq!(item.stats[3].id, "crafted.stat_3299347043");
+        assert_eq!(item.stats[4].id, "fractured.stat_3372524247");
+        assert!(item.stats[5].id.starts_with("explicit."));
+    }
 
     #[test]
     fn relax_uses_current_selection_and_auto_restores_rolls() {

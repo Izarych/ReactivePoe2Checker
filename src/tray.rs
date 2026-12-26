@@ -11,21 +11,13 @@ pub fn icon() -> Vec<u8> {
 pub fn create(window: Window) -> Result<TrayIcon, Box<dyn std::error::Error + Send + Sync>> {
     let menu = Menu::new();
     let settings = MenuItem::new("Настройки", true, None);
-    let example = MenuItem::new("Пример прайс-чека", true, None);
     let quit = MenuItem::new("Выход", true, None);
-    menu.append_items(&[&settings, &example, &quit])?;
-    let (settings, example, quit) = (
-        settings.id().clone(),
-        example.id().clone(),
-        quit.id().clone(),
-    );
+    menu.append_items(&[&settings, &quit])?;
+    let (settings, quit) = (settings.id().clone(), quit.id().clone());
     let sender = window.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == settings {
             sender.send(Action::Settings);
-        }
-        if event.id == example {
-            sender.send(Action::Text(include_str!("../examples/ring.txt").into()));
         }
         if event.id == quit {
             sender.send(Action::Quit);

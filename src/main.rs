@@ -23,8 +23,7 @@ fn main() {
     };
     update::cleanup(first.as_deref() == Some("--updated"));
     let settings = config::Settings::load();
-    let demo = first.as_deref() == Some("--demo");
-    let show = demo || !matches!(&settings, Ok(Some(s)) if s.has_league());
+    let show = !matches!(&settings, Ok(Some(s)) if s.has_league());
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_icon(eframe::egui::IconData {
@@ -34,6 +33,7 @@ fn main() {
             })
             .with_taskbar(false)
             .with_decorations(false)
+            .with_transparent(true)
             .with_always_on_top()
             .with_active(show)
             .with_inner_size([478., 684.])
@@ -41,7 +41,7 @@ fn main() {
         centered: true,
         ..Default::default()
     };
-    if let Err(e) = run(options, settings, demo) {
+    if let Err(e) = run(options, settings) {
         platform::message(&format!("Не удалось открыть интерфейс: {e}"));
     }
 }
@@ -49,7 +49,6 @@ fn main() {
 fn run(
     options: eframe::NativeOptions,
     settings: Result<Option<config::Settings>, String>,
-    demo: bool,
 ) -> Result<(), String> {
     use eframe::EframePumpStatus;
     use winit::event_loop::{ControlFlow, EventLoop};
@@ -62,7 +61,7 @@ fn run(
         "Reactive PoE2 Checker",
         options,
         Box::new(|cc| {
-            let checker = ui::Checker::new(cc, settings, demo)?;
+            let checker = ui::Checker::new(cc, settings)?;
             initialized = true;
             Ok(Box::new(checker))
         }),

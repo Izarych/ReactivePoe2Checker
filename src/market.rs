@@ -26,6 +26,7 @@ pub struct Estimate {
     pub median: f64,
     pub prices: Vec<f64>,
     pub date: String,
+    pub approximate: bool,
 }
 
 impl Market {
@@ -96,36 +97,72 @@ impl Market {
 impl Samples {
     fn compare(&self, item: &Item, date: &str) -> Result<Estimate, &'static str> {
         let mut filters = Vec::new();
+        let mut missing = false;
+        let mut original = true;
         for stat in item
             .stats
             .iter()
             .filter(|s| s.selected && s.id != "map_filters.map_tier")
         {
-            let id = self
-                .0
-                .get(&stat.id)
-                .ok_or("Один из фильтров доступен только на Trade")?;
-            filters.push((*id, stat.min, stat.value.unwrap_or(1.0)));
+            original &= stat.min == stat.value;
+            if let Some(id) = self.0.get(&stat.id) {
+                filters.push((*id, stat.min, stat.value.unwrap_or(1.0)));
+            } else {
+                missing = true;
+            }
         }
         if filters.is_empty() {
             return Err("Отметьте статы для оценки");
         }
+        // Only approximate the initial estimate. Trade and edited minima stay exact.
+        let can_approximate = original && filters.len() >= 2;
+        if missing && !can_approximate {
+            return Err("Один из фильтров доступен только на Trade");
+        }
 
-        let mut matches: Vec<_> = self
-            .1
-            .iter()
-            .filter_map(|Row(price, row)| {
-                let mut distance = 0.0;
-                for &(id, min, target) in &filters {
-                    let &(_, value) = row.iter().find(|(i, _)| *i == id)?;
-                    if min.is_some_and(|min| value < min) {
-                        return None;
+        let mut matches = Vec::new();
+        let mut nearby = Vec::new();
+        let mut wider = Vec::new();
+        'sample: for Row(price, row) in &self.1 {
+            let mut distance = 0.0;
+            let mut worst = 0.0_f64;
+            let mut shortfall = 0.0;
+            for &(id, min, target) in &filters {
+                let Some(&(_, value)) = row.iter().find(|(i, _)| *i == id) else {
+                    continue 'sample;
+                };
+                if let Some(min) = min
+                    && value < min
+                {
+                    if !can_approximate || min == 0.0 {
+                        continue 'sample;
                     }
-                    distance += ((value - target) / target.abs().max(1.0)).powi(2);
+                    let deficit = (min - value) / min.abs();
+                    worst = worst.max(deficit);
+                    shortfall += deficit;
+                    if worst > 0.25 || shortfall > 0.1 * filters.len() as f64 {
+                        continue 'sample;
+                    }
                 }
-                Some((distance, *price))
-            })
-            .collect();
+                distance += ((value - target) / target.abs().max(1.0)).powi(2);
+            }
+            if worst == 0.0 {
+                matches.push((distance, *price));
+            } else if worst <= 0.1 {
+                nearby.push((distance, *price));
+            } else if !missing && filters.len() >= 3 {
+                // Sparse combinations: keep every mod and limit the mean
+                // shortfall to 10%. Better rolls cannot offset a missing one.
+                wider.push((distance, *price));
+            }
+        }
+        let approximate = missing || matches.len() < 3;
+        if matches.len() < 3 {
+            matches.extend(nearby);
+        }
+        if matches.len() < 3 {
+            matches.extend(wider);
+        }
         if matches.len() < 3 {
             return Err("Мало совпадений. Снизьте минимум или снимите фильтр.");
         }
@@ -144,6 +181,7 @@ impl Samples {
             median,
             prices,
             date: date.into(),
+            approximate,
         })
     }
 }
@@ -152,6 +190,55 @@ impl Samples {
 mod tests {
     use super::*;
     use crate::item::Parser;
+
+    #[test]
+    fn nearby_comparisons_leave_search_values_untouched() {
+        let mut item = Parser::default()
+            .parse(
+                "Rarity: Rare\nGold Ring\n--------\n+100 to maximum Life\n+40% to Cold Resistance",
+            )
+            .unwrap();
+        let samples = Samples(
+            HashMap::from([(item.stats[0].id.clone(), 1), (item.stats[1].id.clone(), 2)]),
+            vec![
+                Row(12., vec![(1, 100.), (2, 40.)]),
+                Row(7., vec![(1, 90.), (2, 39.)]),
+                Row(9., vec![(1, 98.), (2, 36.)]),
+                Row(1., vec![(1, 89.), (2, 40.)]),
+            ],
+        );
+        let estimate = samples.compare(&item, "").unwrap();
+        assert!(estimate.approximate);
+        assert_eq!(estimate.median, 9.);
+        assert_eq!(item.stats[0].min, Some(100.));
+        item.stats[0].min = Some(99.);
+        assert!(samples.compare(&item, "").is_err());
+    }
+
+    #[test]
+    fn sparse_triples_require_all_mods_and_limit_shortfalls() {
+        let item = Parser::default()
+            .parse("Rarity: Rare\nGold Ring\n--------\n+100 to maximum Life\n+40% to Cold Resistance\n+40% to Fire Resistance")
+            .unwrap();
+        let samples = Samples(
+            item.stats
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.id.clone(), i as u16))
+                .collect(),
+            vec![
+                Row(15., vec![(0, 100.), (1, 40.), (2, 40.)]),
+                Row(9., vec![(0, 95.), (1, 39.), (2, 39.)]),
+                Row(6., vec![(0, 100.), (1, 30.), (2, 40.)]),
+                Row(1., vec![(0, 150.), (1, 29.), (2, 40.)]),
+                Row(1., vec![(0, 85.), (1, 34.), (2, 39.)]),
+                Row(1., vec![(0, 100.), (1, 40.)]),
+            ],
+        );
+        let estimate = samples.compare(&item, "").unwrap();
+        assert!(estimate.approximate);
+        assert_eq!(estimate.prices, [6., 9., 15.]);
+    }
 
     #[test]
     fn estimate_uses_selected_stats_and_keeps_ties() {
@@ -188,5 +275,14 @@ mod tests {
         );
         assert!(q.median > 0.0);
         assert!(market.estimate("Standard", &item).is_err());
+        let ring = Parser::default()
+            .parse(
+                "Rarity: Rare\nTest\nGold Ring\n--------\n\
+            { Fractured Prefix Modifier }\nAdds 29(25-29) to 37(37-45) Fire damage to Attacks\n\
+            { Prefix Modifier }\n+119(100-119) to maximum Life\n\
+            { Prefix Modifier }\nAdds 24(21-24) to 37(32-37) Cold damage to Attacks",
+            )
+            .unwrap();
+        assert!(market.estimate(&league, &ring).unwrap().median > 0.);
     }
 }

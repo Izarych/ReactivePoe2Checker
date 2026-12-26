@@ -1,5 +1,5 @@
 use crate::{
-    config::{Binding, Currency, Settings, Theme, TradeMode},
+    config::{Binding, Corner, Currency, Settings, Theme, TradeMode},
     item::{Item, Parser, Stat},
     listings::{self, Request, Search, Sort, State},
     market::{Estimate, Market},
@@ -93,7 +93,6 @@ impl Checker {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial: Result<Option<Settings>, String>,
-        demo: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let RawWindowHandle::Win32(hwnd) = cc.window_handle()?.as_raw() else {
             return Err("Требуется Windows".into());
@@ -116,27 +115,26 @@ impl Checker {
         };
         let tray = tray::create(window.clone())?;
         let configured = matches!(&initial, Ok(Some(s)) if s.has_league());
-        let choosing_league = !demo && !configured;
+        let choosing_league = !configured;
         let mut error = initial
             .as_ref()
             .err()
             .map(|e| format!("Проверьте settings.json: {e}"));
         let settings = initial.ok().flatten().unwrap_or_default();
         if configured
-            && !demo
             && settings.autostart
             && let Err(e) = startup::apply(true)
         {
             error = Some(format!("Не удалось настроить автозапуск: {e}"));
         }
-        let start_hidden = !demo && configured && error.is_none();
+        let start_hidden = configured && error.is_none();
         settings.theme.apply(ctx);
         let bindings: Bindings = Default::default();
         if !choosing_league {
             *bindings.lock().unwrap() = settings.shortcuts()?;
         }
         platform::listen(window.clone(), bindings.clone());
-        let mut app = Self {
+        let app = Self {
             window,
             caption: (0, 0),
             actions,
@@ -165,22 +163,13 @@ impl Checker {
             choosing_league,
             quitting: false,
             was_focused: false,
-            update_check: if demo {
-                UpdateCheck::Idle
-            } else {
-                UpdateCheck::Background
-            },
+            update_check: UpdateCheck::Background,
             installing: false,
             release: None,
         };
-        if !demo {
-            update::check(app.window.clone());
-        }
+        update::check(app.window.clone());
         if !start_hidden {
             app.scout.fetch(None);
-        }
-        if demo {
-            app.inspect(include_str!("../examples/ring.txt"));
         }
         Ok(app)
     }
@@ -201,13 +190,20 @@ impl Checker {
         }
     }
 
+    fn clear_item(&mut self) {
+        self.window.dismiss_on_outside_click(false);
+        self.search.reset();
+        self.item = None;
+        self.quote = None;
+        self.estimate = None;
+    }
+
     fn inspect(&mut self, text: &str) {
         if self.choosing_league {
             return;
         }
         self.error = None;
-        self.item = None;
-        self.search.reset();
+        self.clear_item();
         match self.parser.parse(text) {
             Ok(item) => {
                 if self.fonts.insert(item.language) {
@@ -218,10 +214,26 @@ impl Checker {
                 self.sort = Sort::default();
                 self.currency = self.draft.currency;
                 self.trade_mode = self.draft.trade_mode;
-                self.quote = None;
+                self.window.position(Some(self.draft.corner));
+                self.window.dismiss_on_outside_click(true);
+                let request = self.request();
+                self.search.start(request);
                 self.refresh();
             }
             Err(error) => self.error = Some(error.into()),
+        }
+    }
+
+    fn request(&self) -> Request {
+        Request {
+            league: self.league().to_owned(),
+            filters: trade::query(
+                self.item.as_ref().unwrap(),
+                self.exact_base,
+                self.currency,
+                self.trade_mode,
+            ),
+            sort: self.sort,
         }
     }
 
@@ -281,16 +293,17 @@ impl Checker {
                 self.league_error = None;
                 self.scout.fetch(None);
             }
-            self.window.position(matches!(action, Action::Text(_)));
             match action {
                 Action::Settings => {
-                    self.item = None;
+                    self.window.position(None);
+                    self.clear_item();
                     self.error = None;
                 }
                 Action::Text(text) => self.inspect(&text),
                 Action::Error(e) => {
+                    self.window.position(None);
                     self.error = Some(e);
-                    self.item = None;
+                    self.clear_item();
                 }
                 Action::Quit => {
                     self.quitting = true;
@@ -432,12 +445,16 @@ impl Checker {
                 let close = ui.add(egui::Button::new(RichText::new("×").size(20.)).frame(false))
                     .on_hover_text("Скрыть · Esc");
                 if close.clicked() {
+                    self.clear_item();
                     self.window.hide();
                 }
                 if self.item.is_some() {
                     let label = if self.release.is_some() { "Настройки · Обновление" } else { "Настройки" };
                     let settings = ui.button(label);
-                    if settings.clicked() { self.item = None; }
+                    if settings.clicked() {
+                        self.clear_item();
+                        self.window.position(None);
+                    }
                     settings.rect.left()
                 } else {
                     let version = ui.label(hint(format!("v{}", update::VERSION)))
@@ -449,6 +466,7 @@ impl Checker {
     }
 
     fn settings_ui(&mut self, ui: &mut Ui, p: Palette) {
+        ui.spacing_mut().item_spacing.y = 4.;
         if let Some(error) = &self.error {
             ui.colored_label(GOLD, error);
         }
@@ -509,7 +527,7 @@ impl Checker {
         });
         ui.add_space(4.);
         ui.label(bold("Поиск по умолчанию", 16., TEXT));
-        card(p).show(ui, |ui| {
+        card(p).inner_margin(9).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
             ui.horizontal(|ui| {
@@ -532,12 +550,23 @@ impl Checker {
                 ui.add_sized([88., 30.], egui::Label::new("Покупка"));
                 theme::trade_mode(ui, &mut self.draft.trade_mode, ui.available_width());
             });
+            ui.horizontal(|ui| {
+                ui.add_sized([88., 30.], egui::Label::new("Угол окна"));
+                egui::ComboBox::from_id_salt("price-corner")
+                    .width(ui.available_width())
+                    .selected_text(self.draft.corner.label())
+                    .show_ui(ui, |ui| {
+                        for corner in Corner::ALL {
+                            ui.selectable_value(&mut self.draft.corner, corner, corner.label());
+                        }
+                    });
+            });
         });
         ui.add_space(4.);
         ui.label(bold("Горячие клавиши", 16., TEXT));
-        card(p).show(ui, |ui| {
+        card(p).inner_margin(9).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.;
+            ui.spacing_mut().item_spacing.y = 6.;
             ui.horizontal(|ui| {
                 key_field(ui, &mut self.draft.check);
                 ui.label(bold("Проверить цену",14.,p.accent))
@@ -598,6 +627,7 @@ impl Checker {
             .iter()
             .find(|l| l.value == league && l.base_currency_api_id == "exalted")
             .and_then(|l| l.divine_price);
+        let mut prefix = "≈";
         let (price, tip) = if let State::Done(rows) = &self.search.state
             && let Some(median) = rows.median_exalted()
         {
@@ -605,35 +635,43 @@ impl Checker {
                 median,
                 format!("Медиана цен · объявлений: {}", rows.prices.len()),
             )
-        } else if item.scout.is_some() {
-            match &self.quote {
-                Some(Ok(value)) => (*value, "Цена за единицу, без поправки на роллы".into()),
-                None if self.league_error.is_none() => {
-                    ui.spinner();
-                    return;
-                }
-                _ => {
-                    ui.label(hint("Нет оценки"));
-                    return;
-                }
-            }
+        } else if let Some(Ok(value)) = &self.quote {
+            (*value, "Цена за единицу, без поправки на роллы".into())
         } else if let Some(q) = &self.estimate {
             (
                 q.median,
                 format!(
-                    "Медиана по категории · {} похожих · {}\nТочная база и осквернение применяются в поиске.",
+                    "Медиана по категории · {} похожих · {}\n{}",
                     q.prices.len(),
-                    q.date
+                    q.date,
+                    if q.approximate {
+                        "По близким значениям доступных свойств. На Trade минимумы точные."
+                    } else {
+                        "Точная база и осквернение применяются в поиске."
+                    }
                 ),
             )
+        } else if let State::Done(rows) = &self.search.state
+            && let Some(lowest) = rows.lowest_exalted()
+        {
+            prefix = "от";
+            (
+                lowest,
+                "Самая низкая цена среди показанных предложений".into(),
+            )
+        } else if matches!(self.search.state, State::Loading)
+            || (item.scout.is_some() && self.quote.is_none() && self.league_error.is_none())
+        {
+            ui.spinner();
+            return;
         } else {
             ui.label(hint("Нет оценки"));
             return;
         };
         let text = if let Some(rate) = div.filter(|d| *d > 0. && price >= *d) {
-            format!("≈ {:.2} div", price / rate)
+            format!("{prefix} {:.2} div", price / rate)
         } else {
-            format!("≈ {price:.2} ex")
+            format!("{prefix} {price:.2} ex")
         };
         ui.label(bold(text, 20., p.accent))
             .on_hover_text(format!("{price:.2} ex\n{tip}"));
@@ -675,15 +713,17 @@ impl Checker {
         let mut stats_changed = false;
         let mut filters_changed = false;
         let mut relax = false;
+        let mut run = false;
         ui.horizontal(|ui| {
             ui.label(bold("Свойства", 15., TEXT));
             if ui
                 .small_button("Авто")
-                .on_hover_text("Восстановить важные свойства и исходные значения")
+                .on_hover_text("Сбросить минимумы, выбрать важные свойства и запустить поиск")
                 .clicked()
             {
                 item.select_best();
                 stats_changed = true;
+                run = true;
             }
             if ui.small_button("Снять все").clicked() {
                 item.stats.iter_mut().for_each(|s| s.selected = false);
@@ -721,12 +761,13 @@ impl Checker {
             .max_height(max_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 3.;
+                let compact = item.stats.len() > 7;
+                ui.spacing_mut().item_spacing.y = if compact { 1. } else { 3. };
                 ui.spacing_mut().interact_size.y = 20.;
-                ui.spacing_mut().button_padding.y = 2.;
+                ui.spacing_mut().button_padding.y = if compact { 0. } else { 2. };
                 for (i, stat) in item.stats.iter_mut().enumerate() {
                     ui.push_id(i, |ui| {
-                        stats_changed |= stat_row(ui, stat, p);
+                        stats_changed |= stat_row(ui, stat, p, compact);
                     });
                 }
                 if item.stats.is_empty() {
@@ -741,7 +782,6 @@ impl Checker {
             filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, width);
             filters_changed |= currency(ui, &mut self.currency, ui.available_width());
         });
-        let mut run = false;
         let mut open = false;
         let mut copy = false;
         ui.horizontal(|ui| {
@@ -755,7 +795,7 @@ impl Checker {
                     .clicked();
             });
             ui.add_enabled_ui(!loading, |ui| {
-                run = button(ui, p, "Поиск", width - 256.);
+                run |= button(ui, p, "Поиск", width - 256.);
             });
             open = ui
                 .add_sized([110., 35.], egui::Button::new("PoE Trade ↗"))
@@ -789,17 +829,11 @@ impl Checker {
         );
         run |= previous_sort != self.sort;
         if run || open || copy {
-            let filters = trade::query(
-                self.item.as_ref().unwrap(),
-                self.exact_base,
-                self.currency,
-                self.trade_mode,
-            );
-            let league = self.league().to_owned();
+            let request = self.request();
             if open || copy {
                 let url = match &self.search.state {
-                    State::Done(rows) => trade::result_link(&league, &rows.id),
-                    _ => trade::link(&league, &filters),
+                    State::Done(rows) => trade::result_link(&request.league, &rows.id),
+                    _ => trade::link(&request.league, &request.filters),
                 };
                 if open {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
@@ -808,11 +842,7 @@ impl Checker {
                 }
             }
             if run {
-                self.search.start(Request {
-                    league,
-                    filters,
-                    sort: self.sort,
-                });
+                self.search.start(request);
                 ui.ctx().request_repaint();
             }
         }
@@ -828,19 +858,20 @@ fn key_field(ui: &mut Ui, key: &mut String) {
     );
 }
 
-fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
+fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool) -> bool {
     let mut changed = false;
+    let height = if compact { 20. } else { 23. };
     let fill = if stat.selected { p.active } else { p.card };
     let color = if stat.selected { TEXT } else { MUTED };
     egui::Frame::new()
         .fill(fill)
         .corner_radius(6)
-        .inner_margin(3)
+        .inner_margin(egui::Margin::symmetric(3, if compact { 2 } else { 3 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let width = ui.available_width() - 74.;
-                let (rect, response) = ui.allocate_exact_size(vec2(width, 23.), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
                 if stat.selected {
                     let bar = egui::Rect::from_center_size(
                         rect.left_center() + vec2(1., 0.),
@@ -882,7 +913,7 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
                         .range(-1e8..=1e8)
                         .speed(1.)
                         .max_decimals(2);
-                    if ui.add_sized([65., 23.], field).changed() {
+                    if ui.add_sized([65., height], field).changed() {
                         stat.selected = true;
                         changed = true;
                     }
@@ -973,6 +1004,10 @@ fn listings_ui(
 }
 
 impl eframe::App for Checker {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
         if self.quitting {
@@ -996,6 +1031,7 @@ impl eframe::App for Checker {
             || ctx.input(|i| i.key_pressed(egui::Key::Escape))
             || (self.was_focused && !focused && self.item.is_some())
         {
+            self.clear_item();
             self.window.hide();
             self.was_focused = false;
             return;
@@ -1015,7 +1051,13 @@ impl eframe::App for Checker {
         {
             self.inspect(&text);
         }
-        let p = self.draft.theme.palette();
+        let mut p = self.draft.theme.palette();
+        if self.item.is_some() {
+            // Blend only the background layers; keep text, icons and controls crisp.
+            p.bg = p.bg.gamma_multiply(0.65);
+            p.card = p.card.gamma_multiply(0.45);
+            p.active = p.active.gamma_multiply(0.72);
+        }
         let title = egui::TopBottomPanel::top("title")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(12))
             .show(ctx, |ui| self.title(ui, p));

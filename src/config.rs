@@ -11,6 +11,47 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Corner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Слева вверху",
+            Self::TopRight => "Справа вверху",
+            Self::BottomLeft => "Слева внизу",
+            Self::BottomRight => "Справа внизу",
+        }
+    }
+
+    pub fn offset(self, space_x: i32, space_y: i32) -> (i32, i32) {
+        let x = if matches!(self, Self::TopRight | Self::BottomRight) {
+            space_x.max(0)
+        } else {
+            0
+        };
+        let y = if matches!(self, Self::BottomLeft | Self::BottomRight) {
+            space_y.max(0)
+        } else {
+            0
+        };
+        (x, y)
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TradeMode {
     Available,
     #[default]
@@ -112,6 +153,7 @@ pub struct Binding {
 pub struct Settings {
     pub autostart: bool,
     pub theme: Theme,
+    pub corner: Corner,
     pub currency: Currency,
     pub trade_mode: TradeMode,
     pub league: String,
@@ -124,6 +166,7 @@ impl Default for Settings {
         Self {
             autostart: true,
             theme: Theme::default(),
+            corner: Corner::default(),
             currency: Currency::default(),
             trade_mode: TradeMode::default(),
             league: String::new(),
@@ -240,6 +283,24 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn price_check_corner_defaults_and_round_trips() {
+        let mut settings: Settings = serde_json::from_str(r#"{"league":"Standard"}"#).unwrap();
+        assert_eq!(settings.corner, Corner::TopLeft);
+        for (corner, expected) in
+            Corner::ALL
+                .into_iter()
+                .zip([(0, 0), (2082, 0), (0, 756), (2082, 756)])
+        {
+            settings.corner = corner;
+            let loaded: Settings =
+                serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+            assert_eq!(loaded.corner, corner);
+            assert_eq!(corner.offset(2560 - 478, 1440 - 684), expected);
+            assert_eq!(corner.offset(-10, -50), (0, 0));
+        }
+    }
 
     #[test]
     fn existing_settings_keep_hotkeys_and_get_defaults() {

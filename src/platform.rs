@@ -1,7 +1,8 @@
 //! All keyboard and clipboard access is scoped to an explicit action.
-use crate::config::Shortcut;
+use crate::config::{Corner, Shortcut};
 use eframe::egui;
 use std::{
+    cell::Cell,
     ptr::null_mut,
     sync::{Arc, Mutex, mpsc::Sender},
     thread,
@@ -33,6 +34,34 @@ pub struct Window {
     pub handle: isize,
     pub ctx: egui::Context,
     pub tx: Sender<Action>,
+}
+
+// Windows delivers low-level mouse callbacks on the registering UI thread.
+// Only watch button presses while the price check is open. An outside click
+// must also dismiss it when the game kept keyboard focus.
+thread_local! {
+    static CLICK_AWAY: Cell<(HWND, HHOOK)> = const { Cell::new((null_mut(), null_mut())) };
+}
+
+unsafe extern "system" fn outside_click(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32
+            && matches!(
+                msg as u32,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            )
+        {
+            let (hwnd, _) = CLICK_AWAY.get();
+            let mut bounds = RECT::default();
+            if !hwnd.is_null()
+                && GetWindowRect(hwnd, &mut bounds) != 0
+                && PtInRect(&bounds, (*(data as *const MSLLHOOKSTRUCT)).pt) == 0
+            {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        CallNextHookEx(null_mut(), code, msg, data)
+    }
 }
 
 // Make the custom header a native title bar. Store only its physical size in
@@ -67,6 +96,19 @@ unsafe extern "system" fn caption_proc(
 }
 
 impl Window {
+    pub fn dismiss_on_outside_click(&self, enable: bool) {
+        let (_, hook) = CLICK_AWAY.get();
+        unsafe {
+            if enable && hook.is_null() {
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), null_mut(), 0);
+                CLICK_AWAY.set((self.handle as HWND, hook));
+            } else if !enable && !hook.is_null() {
+                CLICK_AWAY.set((null_mut(), null_mut()));
+                UnhookWindowsHookEx(hook);
+            }
+        }
+    }
+
     pub fn set_caption(&self, width: u16, height: u16) -> bool {
         let size = width as usize | ((height as usize) << 16);
         unsafe { SetWindowSubclass(self.handle as HWND, Some(caption_proc), 1, size) != 0 }
@@ -102,7 +144,7 @@ impl Window {
         }
     }
 
-    pub fn position(&self, by_cursor: bool) {
+    pub fn position(&self, corner: Option<Corner>) {
         let hwnd = self.handle as HWND;
         let mut cursor = POINT::default();
         let mut bounds = RECT::default();
@@ -121,13 +163,10 @@ impl Window {
             let rect = screen.rcWork;
             let w = bounds.right - bounds.left;
             let h = bounds.bottom - bounds.top;
-            let (x, y) = if by_cursor {
-                let x = if cursor.x + w + 18 < rect.right {
-                    cursor.x + 18
-                } else {
-                    cursor.x - w - 18
-                };
-                (x, cursor.y - 65)
+            let (x, y) = if let Some(corner) = corner {
+                let (dx, dy) =
+                    corner.offset(rect.right - rect.left - w, rect.bottom - rect.top - h);
+                (rect.left + dx, rect.top + dy)
             } else {
                 (
                     (rect.left + rect.right - w) / 2,

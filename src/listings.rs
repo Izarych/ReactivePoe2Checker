@@ -10,7 +10,11 @@ use reqwest::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -142,6 +146,12 @@ pub struct Results {
 }
 
 impl Results {
+    pub fn lowest_exalted(&self) -> Option<f64> {
+        let mut prices = self.prices.iter().map(|p| p.exalted);
+        let first = prices.next()??;
+        prices.try_fold(first, |min, price| Some(min.min(price?)))
+    }
+
     pub fn median_exalted(&self) -> Option<f64> {
         let mut values = self
             .prices
@@ -174,7 +184,7 @@ pub enum State {
 
 pub struct Search {
     pub state: State,
-    generation: u64,
+    generation: Arc<AtomicU64>,
     tx: mpsc::Sender<(u64, Request)>,
     rx: mpsc::Receiver<(u64, Result<Results, String>)>,
 }
@@ -183,12 +193,17 @@ impl Search {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, jobs) = mpsc::channel::<(u64, Request)>();
         let (reply, rx) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let latest = generation.clone();
         std::thread::spawn(move || {
             let client = crate::scout::client();
             let mut rates = RateCache::default();
             let mut next = Instant::now();
             let mut cache: Option<(Request, Instant, Results)> = None;
             while let Ok((id, request)) = jobs.recv() {
+                if latest.load(Ordering::Relaxed) != id {
+                    continue;
+                }
                 let result = if let Some((last, time, values)) = &cache
                     && *last == request
                     && time.elapsed() < Duration::from_secs(30)
@@ -203,6 +218,9 @@ impl Search {
                     // A quick −10% after a search should still run once, without
                     // blocking the UI or requiring another click.
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    if latest.load(Ordering::Relaxed) != id {
+                        continue;
+                    }
                     next = Instant::now() + SEARCH_INTERVAL;
                     let result = fetch(client, &request, &mut next, &mut rates);
                     if let Ok(values) = &result {
@@ -220,28 +238,29 @@ impl Search {
         });
         Self {
             state: State::Idle,
-            generation: 0,
+            generation,
             tx,
             rx,
         }
     }
 
     pub fn reset(&mut self) {
-        self.generation += 1;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.state = State::Idle;
     }
 
     pub fn start(&mut self, request: Request) {
         self.reset();
         self.state = State::Loading;
-        if self.tx.send((self.generation, request)).is_err() {
+        let id = self.generation.load(Ordering::Relaxed);
+        if self.tx.send((id, request)).is_err() {
             self.state = State::Error("Нет подключения к Trade".into());
         }
     }
 
     pub fn update(&mut self) {
         while let Ok((id, result)) = self.rx.try_recv() {
-            if id == self.generation {
+            if id == self.generation.load(Ordering::Relaxed) {
                 self.state = match result {
                     Ok(rows) => State::Done(rows),
                     Err(msg) => State::Error(msg),
@@ -402,6 +421,7 @@ mod tests {
             prices,
         };
         assert_eq!(result.median_exalted(), Some(30.));
+        assert_eq!(result.lowest_exalted(), Some(2.));
     }
 
     #[test]
