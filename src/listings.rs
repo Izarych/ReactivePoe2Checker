@@ -1,4 +1,5 @@
 //! One explicit search fetches at most one page of ten listings.
+use chrono::{DateTime, Utc};
 use eframe::egui;
 use reqwest::{
     Url,
@@ -33,7 +34,7 @@ struct Hit {
 #[derive(Deserialize)]
 struct Listing {
     price: Option<Price>,
-    indexed: String,
+    indexed: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -41,7 +42,84 @@ pub struct Price {
     pub amount: f64,
     pub currency: String,
     #[serde(skip)]
-    pub time: String,
+    pub indexed: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Cheapest,
+    Newest,
+}
+
+impl Sort {
+    fn trade(self) -> Value {
+        match self {
+            Self::Cheapest => json!({"price": "asc"}),
+            Self::Newest => json!({"indexed": "desc"}),
+        }
+    }
+
+    fn compare(self, a: &Price, b: &Price) -> std::cmp::Ordering {
+        let newest = b.indexed.cmp(&a.indexed);
+        if self == Self::Newest {
+            return newest;
+        }
+        let tier = |currency: &str| match currency {
+            "exalted" => 0,
+            "chaos" => 1,
+            "divine" => 2,
+            _ => 3,
+        };
+        tier(&a.currency)
+            .cmp(&tier(&b.currency))
+            .then_with(|| a.currency.cmp(&b.currency))
+            .then_with(|| a.amount.total_cmp(&b.amount))
+            .then(newest)
+    }
+}
+
+impl Page {
+    fn prices(self, sort: Sort) -> Vec<Price> {
+        let mut prices: Vec<_> = self
+            .result
+            .into_iter()
+            .flatten()
+            .filter_map(|hit| {
+                let mut price = hit.listing.price?;
+                price.indexed = hit.listing.indexed.and_then(|date| date.parse().ok());
+                Some(price)
+            })
+            .collect();
+        prices.sort_by(|a, b| sort.compare(a, b));
+        prices
+    }
+}
+
+/// Elapsed time is independent of the local UTC offset, including DST changes.
+/// Return the next label change so the overlay can sleep between updates.
+pub fn age(indexed: DateTime<Utc>, now: DateTime<Utc>) -> (String, Duration) {
+    let elapsed = (now - indexed).to_std().unwrap_or_default();
+    let minutes = elapsed.as_secs() / 60;
+    let (label, step) = match minutes {
+        0 => ("Только что".into(), 60),
+        1..60 => (format!("{minutes} мин назад"), 60),
+        60..1440 => (relative(minutes / 60, "ч", minutes % 60, "мин"), 60),
+        _ => (
+            relative(minutes / 1440, "дн.", minutes / 60 % 24, "ч"),
+            3600,
+        ),
+    };
+    let next = Duration::from_secs((elapsed.as_secs() / step + 1) * step);
+    (label, next - elapsed)
+}
+
+fn relative(major: u64, unit: &str, minor: u64, subunit: &str) -> String {
+    if minor == 0 {
+        format!("{major} {unit} назад")
+    } else {
+        format!("{major} {unit} {minor} {subunit} назад")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +152,7 @@ impl Results {
 pub struct Request {
     pub league: String,
     pub filters: Value,
+    pub sort: Sort,
 }
 
 #[derive(Default)]
@@ -211,7 +290,8 @@ fn fetch(client: &Client, request: &Request, next: &mut Instant) -> Result<Resul
         .unwrap()
         .pop_if_empty()
         .extend(["search", "poe2", &request.league]);
-    let body = json!({"query":request.filters, "sort":{"price":"asc"}});
+    // Let Trade select the right ten matches before ordering the fetched rows.
+    let body = json!({"query":request.filters, "sort":request.sort.trade()});
     let found: Matches = checked(client.post(url).json(&body).send(), next)?
         .json()
         .map_err(|_| "Trade не вернул результаты")?;
@@ -240,12 +320,7 @@ fn fetch(client: &Client, request: &Request, next: &mut Instant) -> Result<Resul
     let page: Page = checked(client.get(url).send(), next)?
         .json()
         .map_err(|_| "Не удалось получить цены")?;
-    for hit in page.result.into_iter().flatten() {
-        if let Some(mut price) = hit.listing.price {
-            price.time = hit.listing.indexed;
-            rows.prices.push(price);
-        }
-    }
+    rows.prices = page.prices(request.sort);
     Ok(rows)
 }
 
@@ -264,11 +339,88 @@ mod tests {
             result.prices.push(Price {
                 amount,
                 currency: currency.into(),
-                time: String::new(),
+                indexed: None,
             });
         }
         assert_eq!(result.median_exalted(Some(350.)), Some(100.));
         assert_eq!(result.median_exalted(None), None);
+    }
+
+    #[test]
+    fn newest_first_even_with_offsets_and_missing_timestamps() {
+        let hit = |amount, indexed: Option<&str>| json!({"listing":{"price":{"amount":amount,"currency":"divine"}, "indexed":indexed}});
+        let page: Page = serde_json::from_value(json!({"result":[
+            hit(1, Some("2026-12-26T14:00:00+03:00")),
+            hit(2, None),
+            null,
+            hit(3, Some("2026-12-26T11:01:00Z")),
+            hit(4, Some("invalid")),
+            hit(5, Some("2026-12-26T06:00:30-05:00")),
+            {"listing":{"price":null}}
+        ]}))
+        .unwrap();
+        assert_eq!(Sort::Newest.trade(), json!({"indexed":"desc"}));
+        let prices = page.prices(Sort::Newest);
+        assert_eq!(
+            prices.iter().map(|p| p.amount).collect::<Vec<_>>(),
+            [3., 5., 1., 2., 4.]
+        );
+    }
+
+    #[test]
+    fn cheapest_groups_currencies_then_amount_then_newest() {
+        let hit = |currency: &str, amount: f64, minute: u8| {
+            json!({"listing":{
+                "price":{"amount":amount,"currency":currency},
+                "indexed":format!("2026-12-26T14:{minute:02}:00Z")
+            }})
+        };
+        let page: Page = serde_json::from_value(json!({"result":[
+            hit("divine", 1., 5), hit("chaos", 2., 3), hit("exalted", 20., 1),
+            hit("exalted", 2., 2), hit("chaos", 1., 6), hit("exalted", 2., 4),
+            hit("divine", 0.5, 7)
+        ]}))
+        .unwrap();
+        assert_eq!(Sort::default().trade(), json!({"price":"asc"}));
+        let prices = page.prices(Sort::default());
+        let rows: Vec<_> = prices
+            .iter()
+            .map(|p| (p.currency.as_str(), p.amount))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("exalted", 2.),
+                ("exalted", 2.),
+                ("exalted", 20.),
+                ("chaos", 1.),
+                ("chaos", 2.),
+                ("divine", 0.5),
+                ("divine", 1.)
+            ]
+        );
+        assert!(prices[0].indexed > prices[1].indexed);
+    }
+
+    #[test]
+    fn relative_time_and_next_change() {
+        let now = "2026-12-26T13:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        for (seconds, label, until) in [
+            (-10, "Только что", 60),
+            (59, "Только что", 1),
+            (60, "1 мин назад", 60),
+            (3599, "59 мин назад", 1),
+            (3600, "1 ч назад", 60),
+            (3785, "1 ч 3 мин назад", 55),
+            (86400, "1 дн. назад", 3600),
+            (90001, "1 дн. 1 ч назад", 3599),
+        ] {
+            let indexed = now - chrono::TimeDelta::seconds(seconds);
+            assert_eq!(
+                age(indexed, now),
+                (label.into(), Duration::from_secs(until))
+            );
+        }
     }
 
     #[test]
@@ -285,17 +437,27 @@ mod tests {
     #[test]
     #[ignore = "one real search on the PoE 2 trade site"]
     fn live_trade_search() {
-        use crate::{config::Currency, item::Parser, trade};
+        use crate::{
+            config::{Currency, TradeMode},
+            item::Parser,
+            trade,
+        };
         let mut item = Parser::default()
             .parse(include_str!("../examples/ring.txt"))
             .unwrap();
         item.relax_selected();
         let req = Request {
             league: "Conquerors of Wraeclast".into(),
-            filters: trade::query(&item, true, Currency::ExaltedDivine),
+            filters: trade::query(&item, true, Currency::ExaltedDivine, TradeMode::default()),
+            sort: Sort::default(),
         };
         let result = fetch(&crate::scout::client().unwrap(), &req, &mut Instant::now()).unwrap();
         println!("{} matches, {:?}", result.total, result.prices);
+        assert!(
+            result
+                .prices
+                .is_sorted_by(|a, b| req.sort.compare(a, b).is_le())
+        );
         assert!(
             result
                 .prices

@@ -1,4 +1,4 @@
-use crate::config::{Currency, Theme};
+use crate::config::{Currency, Theme, TradeMode};
 use eframe::egui::{self, Color32 as Color, FontFamily, RichText, Stroke, Ui};
 
 pub const TEXT: Color = Color::from_rgb(240, 240, 244);
@@ -140,6 +140,7 @@ pub fn currency(ui: &mut Ui, choice: &mut Currency, width: f32) -> bool {
     let old = *choice;
     egui::ComboBox::from_id_salt("price-currency")
         .width(width)
+        .truncate()
         .selected_text(choice.trade().1)
         .show_ui(ui, |ui| {
             for option in Currency::ALL {
@@ -147,4 +148,90 @@ pub fn currency(ui: &mut Ui, choice: &mut Currency, width: f32) -> bool {
             }
         });
     old != *choice
+}
+
+pub fn trade_mode(ui: &mut Ui, choice: &mut TradeMode, width: f32) -> bool {
+    let old = *choice;
+    let label = |mode| match mode {
+        TradeMode::InstantBuyout => "Instant Buyout",
+        TradeMode::InPerson => "У игрока",
+    };
+    let tip = |mode| match mode {
+        TradeMode::InstantBuyout => "Мгновенная покупка без участия продавца",
+        TradeMode::InPerson => "In Person (Online) · из тайника игрока в сети",
+    };
+    egui::ComboBox::from_id_salt("trade-mode")
+        .width(width)
+        .selected_text(label(*choice))
+        .show_ui(ui, |ui| {
+            for mode in [TradeMode::InstantBuyout, TradeMode::InPerson] {
+                ui.selectable_value(choice, mode, label(mode))
+                    .on_hover_text(tip(mode));
+            }
+        })
+        .response
+        .on_hover_text(tip(*choice));
+    old != *choice
+}
+
+/// One horizontal strip of square icons, in the same order as the Trade IDs.
+pub struct CurrencyIcons {
+    texture: egui::TextureHandle,
+    labels: Vec<(&'static str, &'static str)>,
+}
+
+impl CurrencyIcons {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let labels: Vec<(&str, &str)> =
+            serde_json::from_str(include_str!("../assets/currencies.json")).unwrap();
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [40 * labels.len(), 40],
+            include_bytes!("../assets/currencies.rgba"),
+        );
+        Self {
+            texture: ctx.load_texture("currencies", image, egui::TextureOptions::LINEAR),
+            labels,
+        }
+    }
+
+    pub fn price(&self, ui: &mut Ui, amount: f64, currency: &str, color: Color) {
+        const SIZE: f32 = 20.;
+        let value = bold(amount.to_string(), SIZE, color);
+        let index = self.labels.binary_search_by_key(&currency, |&(id, _)| id);
+        if let Ok(index) = index {
+            let width = 1. / self.labels.len() as f32;
+            let uv = egui::Rect::from_min_size(
+                egui::pos2(index as f32 * width, 0.),
+                egui::vec2(width, 1.),
+            );
+            let (cell, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(SIZE), egui::Sense::hover());
+            // Centre the artwork on the digits, slightly below the font's line centre.
+            let rect = cell.translate(egui::vec2(0., 1.5));
+            ui.painter()
+                .image(self.texture.id(), rect, uv, Color::WHITE);
+            response.on_hover_text(self.labels[index].1);
+            ui.label(value);
+        } else {
+            // Trade can introduce new currencies between releases.
+            ui.label(value);
+            ui.label(currency);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_cover_all_individual_trade_currencies() {
+        let icons = CurrencyIcons::new(&egui::Context::default());
+        assert!(icons.labels.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for currency in Currency::ALL {
+            if !matches!(currency, Currency::Equivalent | Currency::ExaltedDivine) {
+                assert!(icons.labels.contains(&currency.trade()));
+            }
+        }
+    }
 }

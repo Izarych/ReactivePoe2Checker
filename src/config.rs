@@ -11,6 +11,22 @@ pub enum Theme {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TradeMode {
+    #[default]
+    InstantBuyout,
+    InPerson,
+}
+
+impl TradeMode {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::InstantBuyout => "securable",
+            Self::InPerson => "online",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Currency {
     Equivalent,
     #[default]
@@ -73,6 +89,7 @@ pub struct Settings {
     pub autostart: bool,
     pub theme: Theme,
     pub currency: Currency,
+    pub trade_mode: TradeMode,
     pub league: String,
     pub check: String,
     pub commands: Vec<Binding>,
@@ -84,6 +101,7 @@ impl Default for Settings {
             autostart: true,
             theme: Theme::default(),
             currency: Currency::default(),
+            trade_mode: TradeMode::default(),
             league: String::new(),
             check: "Ctrl+D".into(),
             commands: [("F5", "/hideout"), ("F6", "/deaths"), ("F7", "/played")]
@@ -208,11 +226,14 @@ mod tests {
         assert!(!settings.has_league());
         settings.league = "HC Conquerors of Wraeclast".into();
         assert_eq!(settings.currency, Currency::ExaltedDivine);
+        assert_eq!(settings.trade_mode, TradeMode::InstantBuyout);
+        settings.trade_mode = TradeMode::InPerson;
         settings.currency = Currency::Equivalent;
         settings.theme = Theme::Amethyst;
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.currency, Currency::Equivalent);
+        assert_eq!(restored.trade_mode, TradeMode::InPerson);
         assert!(!restored.autostart);
         assert!(restored.has_league());
         assert_eq!(restored.league, "HC Conquerors of Wraeclast");

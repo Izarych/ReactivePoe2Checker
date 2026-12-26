@@ -1,12 +1,12 @@
 use crate::{
-    config::{Binding, Currency, Settings, Theme},
+    config::{Binding, Currency, Settings, Theme, TradeMode},
     item::{Item, Parser, Stat},
-    listings::{Request, Search, State},
+    listings::{self, Request, Search, Sort, State},
     market::{Estimate, Market},
     platform::{self, Action, Bindings, Window},
     scout::{Event, Key, League, Scout},
     startup,
-    theme::{self, GOLD, MUTED, Palette, TEXT, bold, button, card, currency, hint},
+    theme::{self, CurrencyIcons, GOLD, MUTED, Palette, TEXT, bold, button, card, currency, hint},
     trade, tray, update,
 };
 use eframe::egui::{
@@ -32,6 +32,7 @@ pub struct Checker {
     actions: mpsc::Receiver<Action>,
     _tray: tray_icon::TrayIcon,
     logo: egui::TextureHandle,
+    currency_icons: Option<CurrencyIcons>,
     bindings: Bindings,
     settings: Settings,
     draft: Settings,
@@ -45,7 +46,9 @@ pub struct Checker {
     estimate: Option<Estimate>,
     quote: Option<Result<f64, String>>,
     search: Search,
+    sort: Sort,
     currency: Currency,
+    trade_mode: TradeMode,
     exact_base: bool,
     error: Option<String>,
     start_hidden: bool,
@@ -137,13 +140,16 @@ impl Checker {
             actions,
             _tray: tray,
             logo,
+            currency_icons: None,
             bindings,
             draft: settings.clone(),
             currency: settings.currency,
+            trade_mode: settings.trade_mode,
             settings,
             parser: Parser::default(),
             fonts: HashSet::new(),
             search: Search::new(ctx.clone()),
+            sort: Sort::default(),
             scout: Scout::new(ctx.clone()),
             market: Market::new(),
             leagues: vec![],
@@ -207,7 +213,9 @@ impl Checker {
                 }
                 self.item = Some(item);
                 self.exact_base = true;
+                self.sort = Sort::default();
                 self.currency = self.draft.currency;
+                self.trade_mode = self.draft.trade_mode;
                 self.quote = None;
                 self.refresh();
             }
@@ -465,7 +473,7 @@ impl Checker {
                 });
             });
         }
-        ui.add_space(6.);
+        ui.add_space(2.);
         ui.label(bold("Оформление", 16., TEXT));
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 16.) / 3.;
@@ -490,7 +498,7 @@ impl Checker {
                 }
             }
         });
-        ui.add_space(12.);
+        ui.add_space(4.);
         ui.label(bold("Поиск по умолчанию", 16., TEXT));
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -511,12 +519,16 @@ impl Checker {
                 ui.add_sized([88., 30.], egui::Label::new("Валюта"));
                 currency(ui, &mut self.draft.currency, ui.available_width());
             });
+            ui.horizontal(|ui| {
+                ui.add_sized([88., 30.], egui::Label::new("Покупка"));
+                theme::trade_mode(ui, &mut self.draft.trade_mode, ui.available_width());
+            });
         });
-        ui.add_space(12.);
+        ui.add_space(4.);
         ui.label(bold("Горячие клавиши", 16., TEXT));
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 10.;
+            ui.spacing_mut().item_spacing.y = 8.;
             ui.horizontal(|ui| {
                 key_field(ui, &mut self.draft.check);
                 ui.label(bold("Проверить цену",14.,p.accent))
@@ -695,6 +707,9 @@ impl Checker {
             });
         let mut filters_changed = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding.x = 7.;
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.spacing_mut().interact_size.y = 31.;
             if item.category.is_some() {
                 let base_text = if self.exact_base {
                     "Точная база"
@@ -710,6 +725,7 @@ impl Checker {
                     filters_changed = true;
                 }
             }
+            filters_changed |= theme::trade_mode(ui, &mut self.trade_mode, 134.);
             filters_changed |= currency(ui, &mut self.currency, ui.available_width());
         });
         let mut run = false;
@@ -749,8 +765,23 @@ impl Checker {
             }
             ui.ctx().request_repaint();
         }
+        ui.separator();
+        let previous_sort = self.sort;
+        listings_ui(
+            ui,
+            p,
+            &self.search.state,
+            &mut self.currency_icons,
+            &mut self.sort,
+        );
+        run |= previous_sort != self.sort;
         if run || open || copy {
-            let filters = trade::query(self.item.as_ref().unwrap(), self.exact_base, self.currency);
+            let filters = trade::query(
+                self.item.as_ref().unwrap(),
+                self.exact_base,
+                self.currency,
+                self.trade_mode,
+            );
             let league = self.league().to_owned();
             if open || copy {
                 let url = match &self.search.state {
@@ -764,11 +795,14 @@ impl Checker {
                 }
             }
             if run {
-                self.search.start(Request { league, filters });
+                self.search.start(Request {
+                    league,
+                    filters,
+                    sort: self.sort,
+                });
+                ui.ctx().request_repaint();
             }
         }
-        ui.separator();
-        listings_ui(ui, p, &self.search.state);
     }
 }
 
@@ -845,7 +879,27 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
     changed
 }
 
-fn listings_ui(ui: &mut Ui, p: Palette, state: &State) {
+fn listing_time(ui: &mut Ui, price: &listings::Price, now: chrono::DateTime<chrono::Utc>) {
+    let Some(indexed) = price.indexed else {
+        ui.label(hint("—"));
+        return;
+    };
+    let (label, delay) = listings::age(indexed, now);
+    ui.ctx().request_repaint_after(delay);
+    ui.label(RichText::new(label).size(14.).color(MUTED))
+        .on_hover_ui(|ui| {
+            let local = indexed.with_timezone(&chrono::Local);
+            ui.label(local.format("%d.%m.%Y в %H:%M:%S (UTC%:z)").to_string());
+        });
+}
+
+fn listings_ui(
+    ui: &mut Ui,
+    p: Palette,
+    state: &State,
+    icons: &mut Option<CurrencyIcons>,
+    sort: &mut Sort,
+) {
     match state {
         State::Idle => {}
         State::Loading => {
@@ -862,40 +916,46 @@ fn listings_ui(ui: &mut Ui, p: Palette, state: &State) {
                 ui.label(bold("Предложения", 15., TEXT));
                 ui.label(hint(format!("{} из {}", rows.prices.len(), rows.total)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(hint("Время · UTC"));
+                    let (label, tip, next) = match sort {
+                        Sort::Cheapest => (
+                            "Сначала дешёвые",
+                            "Найти самые свежие предложения",
+                            Sort::Newest,
+                        ),
+                        Sort::Newest => (
+                            "Сначала новые",
+                            "Найти самые дешёвые предложения",
+                            Sort::Cheapest,
+                        ),
+                    };
+                    if ui.small_button(label).on_hover_text(tip).clicked() {
+                        *sort = next;
+                    }
                 });
             });
             if rows.prices.is_empty() {
                 ui.label(hint("Нет предложений с ценой"));
+                return;
             }
+            let icons = icons.get_or_insert_with(|| CurrencyIcons::new(ui.ctx()));
+            let now = chrono::Utc::now();
             egui::ScrollArea::vertical()
                 .id_salt("listings")
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 1.;
-                    ui.spacing_mut().interact_size.y = 19.;
+                    ui.spacing_mut().item_spacing = vec2(5., 1.);
+                    ui.spacing_mut().interact_size.y = 27.;
                     for (i, price) in rows.prices.iter().enumerate() {
                         egui::Frame::new()
                             .fill(if i % 2 == 0 { p.card } else { p.bg })
-                            .inner_margin(3)
+                            .inner_margin(egui::Margin::symmetric(7, 2))
                             .corner_radius(4)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let name = Currency::ALL
-                                        .iter()
-                                        .find(|c| c.trade().0 == price.currency)
-                                        .map(|c| c.trade().1)
-                                        .unwrap_or(&price.currency);
-                                    ui.label(bold(price.amount.to_string(), 15., p.accent));
-                                    ui.label(name);
+                                    icons.price(ui, price.amount, &price.currency, p.accent);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let stamp = price
-                                            .time
-                                            .get(5..16)
-                                            .unwrap_or(&price.time)
-                                            .replace('T', "  ");
-                                        ui.label(hint(stamp));
+                                        listing_time(ui, price, now);
                                     });
                                 });
                             });

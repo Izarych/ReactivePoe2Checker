@@ -1,11 +1,14 @@
-use crate::{config::Currency, item::Item};
+use crate::{
+    config::{Currency, TradeMode},
+    item::Item,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::{Compression, write::GzEncoder};
 use reqwest::Url;
 use serde_json::{Value, json};
 use std::io::Write;
 
-pub fn query(item: &Item, exact_base: bool, currency: Currency) -> Value {
+pub fn query(item: &Item, exact_base: bool, currency: Currency, mode: TradeMode) -> Value {
     let mut fields = json!({});
     let mut stats = Vec::new();
     for stat in item.stats.iter().filter(|s| s.selected) {
@@ -31,7 +34,7 @@ pub fn query(item: &Item, exact_base: bool, currency: Currency) -> Value {
         fields["type_filters"]["filters"]["rarity"] = json!({"option":item.rarity.to_lowercase()});
     }
     let mut query = json!({
-        "status": {"option": "available"},
+        "status": {"option": mode.status()},
         "stats": [{"type":"and","filters":stats}],
         "filters": fields
     });
@@ -79,7 +82,10 @@ mod tests {
             stat.selected = stat.id == "explicit.stat_3299347043";
             stat.min = Some(68.0);
         }
-        let url = link("Test League", &query(&item, true, Currency::Divine));
+        let url = link(
+            "Test League",
+            &query(&item, true, Currency::Divine, TradeMode::InPerson),
+        );
         assert!(url.starts_with("https://pathofexile2.com/trade/search/poe2/Test%20League/H4sI"));
         let data = URL_SAFE_NO_PAD
             .decode(url.rsplit('/').next().unwrap())
@@ -93,12 +99,14 @@ mod tests {
         assert_eq!(filters.len(), 1);
         assert_eq!(filters[0]["value"]["min"], 68.0);
         assert_eq!(req["type"], "Amethyst Ring");
+        assert_eq!(req["status"]["option"], "online");
         assert_eq!(
             req["filters"]["trade_filters"]["filters"]["price"]["option"],
             "divine"
         );
         assert!(req["name"].is_null());
-        let wide = query(&item, false, Currency::Equivalent);
+        let wide = query(&item, false, Currency::Equivalent, TradeMode::default());
+        assert_eq!(wide["status"]["option"], "securable");
         assert!(wide["type"].is_null());
         assert!(wide["filters"]["trade_filters"].is_null());
         assert_eq!(
@@ -114,7 +122,12 @@ mod tests {
             .unwrap();
         item.relax_selected();
         assert_eq!(item.stats[0].min, Some(12.));
-        let search = query(&item, true, Currency::ExaltedDivine);
+        let search = query(
+            &item,
+            true,
+            Currency::ExaltedDivine,
+            TradeMode::InstantBuyout,
+        );
         let url = link("Conquerors of Wraeclast", &search);
         println!("{url}");
         assert!(url.len() < 2048);
