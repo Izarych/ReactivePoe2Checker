@@ -25,9 +25,13 @@ try {
     if ((Get-FileHash $app).Hash -ne $hash) { throw 'Installed EXE differs from build' }
     Set-Content -LiteralPath $config -Encoding ASCII -Value '{"league":"Standard","autostart":false}'
     $configHash = (Get-FileHash $config).Hash
+    New-Item -ItemType Directory -Path "$root\market\cache" -Force | Out-Null
+    Set-Content -LiteralPath "$root\market\cache\checked" -Value 'test'
     Remove-Item -LiteralPath "$root\market\index.json"
     Run-Setup $package @("/DIR=`"$root`"")
     if (!(Test-Path "$root\market\index.json") -or !(Test-Path "$root\market\ring.gz")) { throw 'Missing price data' }
+    if (!(Test-Path "$root\market\feature_importances_index.gz") -or !(Test-Path "$root\market\craft_oracle_affix_catalog.gz")) { throw 'Missing modifier data' }
+    if (!(Test-Path "$root\market\cache\checked")) { throw 'Upgrade cleared the price cache' }
     if ((Get-FileHash $config).Hash -ne $configHash) { throw 'Upgrade overwrote the settings' }
 } finally {
     if (Test-Path $uninstall) { Run-Setup $uninstall @() }

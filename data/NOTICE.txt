@@ -11,7 +11,8 @@ MIT License
 
 Copyright (c) 2020 Dominique Alexandre
 
-Optional market snapshot derived from StashSage mobile pack v1.0.5
+Market samples, model feature importances and affix catalog derived from
+StashSage v1.0.5 and subsequent data updates
 (https://github.com/rheinze08/StashSage), MIT License
 Copyright (c) 2026 Budodude
 

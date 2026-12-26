@@ -4,7 +4,7 @@ $savedPath = $env:PATH
 Push-Location $PSScriptRoot
 try {
     $env:PATH = "$PSScriptRoot\.tools\bin;$HOME\.cargo\bin;$savedPath"
-    if (!(Test-Path 'market\index.json')) {
+    if (!(Test-Path 'market\index.json') -or !(Test-Path 'market\feature_importances_index.gz') -or !(Test-Path 'market\craft_oracle_affix_catalog.gz')) {
         python tools\prices.py
         if ($LASTEXITCODE) { throw 'Market snapshot failed' }
     }
@@ -15,7 +15,7 @@ try {
     if ($LASTEXITCODE) { throw 'Clippy failed' }
     cargo test --release --locked
     if ($LASTEXITCODE) { throw 'Tests failed' }
-    cargo test --release --locked ring_snapshot -- --ignored
+    cargo test --release --locked _snapshot -- --ignored
     if ($LASTEXITCODE) { throw 'Market snapshot test failed' }
     if ($VerifyOnline) {
         cargo test --release --locked live_league_and_quotes -- --ignored

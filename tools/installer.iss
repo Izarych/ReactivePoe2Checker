@@ -58,6 +58,8 @@ Filename: "{app}\{#Exe}"; Parameters: "--updated"; Flags: nowait; Check: Updatin
 
 [UninstallDelete]
 Type: files; Name: "{app}\.reactive-setup.exe"
+Type: filesandordirs; Name: "{app}\market\cache"
+Type: dirifempty; Name: "{app}\market"
 
 [Code]
 function Updating: Boolean;

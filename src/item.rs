@@ -23,9 +23,14 @@ static NUMBER: LazyLock<Regex> =
 // Advanced descriptions attach the possible roll to each actual value,
 // e.g. "Adds 20(16-20) to 29(25-31) Cold damage to Attacks".
 static ROLL_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([0-9])[(（][+-]?[0-9]+(?:[.,][0-9]+)?\s*[-–—]\s*[+-]?[0-9]+(?:[.,][0-9]+)?[)）]")
-        .unwrap()
+    Regex::new(
+        r"([0-9])[(（]([+-]?[0-9]+(?:[.,][0-9]+)?)\s*[-–—]\s*([+-]?[0-9]+(?:[.,][0-9]+)?)[)）]",
+    )
+    .unwrap()
 });
+// Localized advanced modifier headers place the tier inside parentheses.
+static TIER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[(（][^()（）0-9]*?([1-9][0-9]?)[^()（）0-9]*[)）]").unwrap());
 
 #[derive(Deserialize)]
 struct Entry(String, String, Option<u32>, Option<String>); // Name, base, Scout ID, category
@@ -49,6 +54,17 @@ fn dictionary(language: &str) -> Dictionary {
     let mut bytes = Vec::new();
     GzDecoder::new(compressed).read_to_end(&mut bytes).unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+pub fn trade_ids() -> HashMap<String, Vec<String>> {
+    let mut ids = HashMap::<_, Vec<_>>::new();
+    for (name, templates) in dictionary("en").1 {
+        let key = name.trim().to_lowercase().replace("+#", "#");
+        ids.entry(key)
+            .or_default()
+            .extend(templates.into_iter().map(|t| t.0));
+    }
+    ids
 }
 
 #[derive(Default)]
@@ -77,7 +93,26 @@ pub struct Stat {
     pub selected: bool,
     pub min: Option<f64>,
     pub value: Option<f64>,
+    pub tier: Option<u8>,
+    pub ranges: Vec<(f64, f64)>,
+    pub rating: Option<Rating>,
     priority: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub enum Badge {
+    #[default]
+    None,
+    Star,
+    Diamond,
+}
+
+#[derive(Clone, Copy)]
+pub struct Rating {
+    pub badge: Badge,
+    pub rank: usize,
+    pub count: usize,
+    pub bonus: u8,
 }
 
 impl Stat {
@@ -88,6 +123,9 @@ impl Stat {
             selected: false,
             min: value,
             value,
+            tier: None,
+            ranges: vec![],
+            rating: None,
             priority,
         }
     }
@@ -109,9 +147,14 @@ impl Item {
 
     pub fn select_best(&mut self) {
         let mut stats = self.stats.iter_mut().collect::<Vec<_>>();
-        stats.sort_by_key(|s| std::cmp::Reverse(s.priority));
+        stats.sort_by_key(|s| {
+            let badge = s.rating.map(|r| r.badge).unwrap_or_default();
+            let bonus = s.rating.map(|r| r.bonus).unwrap_or_default();
+            std::cmp::Reverse((badge, s.priority >= 50, s.priority.saturating_add(bonus)))
+        });
         for (i, stat) in stats.into_iter().enumerate() {
-            stat.selected = i < 3 && stat.priority >= 50;
+            stat.selected = i < 3
+                && (stat.priority >= 50 || stat.rating.is_some_and(|r| r.badge != Badge::None));
             stat.min = stat.value;
         }
     }
@@ -272,13 +315,16 @@ impl Parser {
                 || (class.starts_with("armour.") && class != "armour.quiver")
         });
         let mut kind = "explicit";
+        let mut tier = None;
         for &raw in body {
             if raw.starts_with("--------") {
                 kind = "explicit";
+                tier = None;
                 continue;
             }
             if raw.starts_with('{') {
                 kind = modifier_kind(raw);
+                tier = TIER.captures(raw).and_then(|c| c[1].parse().ok());
                 continue;
             }
             let cleaned = ROLL_RANGE.replace_all(raw, "$1");
@@ -312,8 +358,18 @@ impl Parser {
                 }
                 continue;
             }
-            if let Some(stat) = modifier(line, dict, equipment, kind) {
+            if let Some(mut stat) = modifier(line, dict, equipment, kind) {
                 if !item.stats.iter().any(|s| s.id == stat.id) {
+                    stat.tier = tier;
+                    stat.ranges = ROLL_RANGE
+                        .captures_iter(raw)
+                        .filter_map(|c| {
+                            Some((
+                                c[2].replace(',', ".").parse().ok()?,
+                                c[3].replace(',', ".").parse().ok()?,
+                            ))
+                        })
+                        .collect();
                     item.stats.push(stat);
                 }
             } else if NUMBER.is_match(line) && !line.starts_with('(') {
@@ -375,6 +431,9 @@ mod tests {
         assert!(!item.stats[0].selected);
         assert_eq!(item.stats[1].id, "fractured.stat_1573130764");
         assert_eq!(item.stats[1].min, Some(33.));
+        assert_eq!(item.stats[1].tier, Some(1));
+        assert_eq!(item.stats[1].ranges, [(25., 29.), (37., 45.)]);
+        assert_eq!(item.stats[0].tier, None);
         assert_eq!(item.stats[2].id, "desecrated.stat_3299347043");
         assert_eq!(item.stats[2].min, Some(157.));
         assert_eq!(item.stats[3].id, "crafted.stat_3917489142");
@@ -399,6 +458,9 @@ mod tests {
         assert_eq!(item.stats[1].id, "explicit.stat_2451402625");
         assert_eq!(item.stats[2].id, "explicit.stat_915769802");
         assert_eq!(item.stats[2].min, Some(124.));
+        assert_eq!(item.stats[2].tier, Some(1));
+        assert_eq!(item.stats[3].tier, Some(3));
+        assert_eq!(item.stats[5].tier, None);
         assert_eq!(item.stats[3].id, "crafted.stat_3299347043");
         assert_eq!(item.stats[4].id, "fractured.stat_3372524247");
         assert!(item.stats[5].id.starts_with("explicit."));

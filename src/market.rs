@@ -1,25 +1,41 @@
 //! Offline comparisons within one league and equipment category.
 use crate::item::Item;
+use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
-use serde::Deserialize;
-use std::{collections::HashMap, fs, io::Read, path::PathBuf};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
 
-#[derive(Deserialize)]
+mod ratings;
+pub mod updates;
+
+const TABLES: [&str; 2] = ["feature_importances_index", "craft_oracle_affix_catalog"];
+
+#[derive(Deserialize, Serialize)]
 struct Index {
     league: String,
     date: String,
+    trained_at: DateTime<Utc>,
+    pack: String,
+    tables: [String; 2],
     bases: HashMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Row(f64, Vec<(u16, f64)>);
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Samples(HashMap<String, u16>, Vec<Row>);
 
 pub struct Market {
+    root: PathBuf,
     path: PathBuf,
     index: Option<Index>,
     loaded: Option<(String, Samples)>,
+    guide: Option<ratings::Guide>,
 }
 
 pub struct Estimate {
@@ -27,6 +43,18 @@ pub struct Estimate {
     pub prices: Vec<f64>,
     pub date: String,
     pub approximate: bool,
+}
+
+fn read_index(path: &Path) -> Option<Index> {
+    let data = fs::read(path.join("index.json")).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
+fn decompress(path: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path.join(format!("{name}.gz")))?;
+    let mut raw = Vec::new();
+    GzDecoder::new(file).take(32 << 20).read_to_end(&mut raw)?;
+    Ok(raw)
 }
 
 impl Market {
@@ -39,21 +67,39 @@ impl Market {
         } else {
             PathBuf::from("market")
         };
-        let index = fs::read(path.join("index.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
         Self {
+            index: read_index(&path),
+            root: path.clone(),
             path,
-            index,
             loaded: None,
+            guide: None,
         }
+    }
+
+    pub fn watch(&self, league: &str, ctx: eframe::egui::Context) -> updates::Watcher {
+        updates::Watcher::start(self.root.clone(), league.to_owned(), ctx)
+    }
+
+    pub fn select(&mut self, league: &str) {
+        let (path, index) = updates::current(&self.root, league);
+        self.path = path;
+        self.index = index;
+        self.loaded = None;
+        self.guide = None;
     }
 
     pub fn league(&self) -> Option<&str> {
         self.index.as_ref().map(|idx| idx.league.as_str())
     }
 
-    pub fn estimate(&mut self, league: &str, item: &Item) -> Result<Estimate, &'static str> {
+    pub fn date(&self, league: &str) -> Option<&str> {
+        self.index
+            .as_ref()
+            .filter(|i| i.league == league)
+            .map(|i| i.date.as_str())
+    }
+
+    fn load(&mut self, league: &str, item: &Item) -> Result<(), &'static str> {
         if item.rarity != "Rare" {
             return Err("Для этой базы доступен поиск на Trade");
         }
@@ -79,17 +125,32 @@ impl Market {
             return Err("Неизвестная категория");
         }
         if self.loaded.as_ref().is_none_or(|(key, _)| key != &category) {
-            let compressed = fs::read(self.path.join(format!("{category}.gz")))
-                .map_err(|_| "Нет выборки для категории")?;
-            let mut raw = Vec::new();
-            GzDecoder::new(&compressed[..])
-                .take(32 << 20)
-                .read_to_end(&mut raw)
-                .map_err(|_| "Ошибка чтения выборки")?;
+            let raw = decompress(&self.path, &category).map_err(|_| "Ошибка чтения выборки")?;
             let samples = serde_json::from_slice(&raw).map_err(|_| "Неверный формат выборки")?;
             self.loaded = Some((category, samples));
         }
+        Ok(())
+    }
+
+    pub fn rate(&mut self, league: &str, item: &mut Item) {
+        for stat in &mut item.stats {
+            stat.rating = None;
+        }
+        if self.load(league, item).is_err() {
+            return;
+        }
+        let guide = self
+            .guide
+            .get_or_insert_with(|| ratings::Guide::load(&self.path).unwrap_or_default());
+        if let Some((category, samples)) = &self.loaded {
+            guide.rate(category, samples, item);
+        }
+    }
+
+    pub fn estimate(&mut self, league: &str, item: &Item) -> Result<Estimate, &'static str> {
+        self.load(league, item)?;
         let samples = &self.loaded.as_ref().unwrap().1;
+        let index = self.index.as_ref().unwrap();
         samples.compare(item, &index.date)
     }
 }
@@ -256,6 +317,76 @@ mod tests {
         assert!(samples.compare(&item, "").is_err());
         item.stats[0].selected = false;
         assert!(samples.compare(&item, "").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires the bundled StashSage tables"]
+    fn modifier_snapshot() {
+        use crate::item::Badge;
+        let mut market = Market::new();
+        let league = market.league().unwrap().to_string();
+        let mut parser = Parser::default();
+        let mut gloves = parser
+            .parse(
+                "Rarity: Rare\nCorpse Grip\nBurnished Gauntlets\n--------\n\
+            { Prefix Modifier (Tier: 2) }\nAdds 20(16-20) to 29(25-31) Cold damage to Attacks\n\
+            { Desecrated Prefix Modifier (Tier: 1) }\n+157(140-159) to maximum Life\n\
+            { Prefix Modifier (Tier: 3) }\nAdds 11(7-11) to 18(14-20) Physical Damage to Attacks\n\
+            { Suffix Modifier (Tier: 4) }\n+29(26-30)% to Cold Resistance\n\
+            { Suffix Modifier (Tier: 2) }\n+34(32-37)% of Armour also applies to Elemental Damage\n\
+            { Suffix Modifier (Tier: 1) }\n+2 to Level of all Melee Skills",
+            )
+            .unwrap();
+        let start = std::time::Instant::now();
+        market.rate(&league, &mut gloves);
+        println!("First rating: {:?}", start.elapsed());
+        gloves.select_best();
+        let badges: Vec<_> = gloves
+            .stats
+            .iter()
+            .map(|s| s.rating.map(|r| r.badge).unwrap_or_default())
+            .collect();
+        assert_eq!(
+            badges,
+            [
+                Badge::None,
+                Badge::Star,
+                Badge::None,
+                Badge::None,
+                Badge::None,
+                Badge::Diamond
+            ]
+        );
+        assert_eq!(gloves.stats[5].rating.unwrap().rank, 1);
+        assert!(gloves.stats[1].selected && gloves.stats[5].selected);
+        assert_eq!(gloves.stats.iter().filter(|s| s.selected).count(), 3);
+        for s in gloves.stats.iter().filter(|s| s.selected) {
+            println!("Auto: {}", s.label);
+        }
+        let start = std::time::Instant::now();
+        gloves.relax_selected();
+        market.rate(&league, &mut gloves);
+        println!("Repeated rating: {:?}", start.elapsed());
+        assert_eq!(gloves.stats[5].min, Some(1.));
+        assert_eq!(gloves.stats[5].rating.unwrap().badge, Badge::Diamond);
+        gloves.select_best();
+        assert_eq!(gloves.stats[5].min, Some(2.));
+        market.rate("Standard", &mut gloves);
+        assert!(gloves.stats.iter().all(|s| s.rating.is_none()));
+        assert_eq!(gloves.stats[5].tier, Some(1));
+        let mut boots = parser.parse("Rarity: Rare\nFortress Sabatons\n--------\n{ Prefix Modifier (Tier: 2) }\n30% increased Movement Speed").unwrap();
+        market.rate(&league, &mut boots);
+        assert_eq!(boots.stats[0].rating.unwrap().badge, Badge::Star);
+        let mut top = parser
+            .parse("Rarity: Rare\nFortress Sabatons\n--------\n35% increased Movement Speed")
+            .unwrap();
+        market.rate(&league, &mut top);
+        assert_eq!(top.stats[0].rating.unwrap().badge, Badge::Diamond);
+        assert_eq!(top.stats[0].tier, None);
+        let mut ru = parser.parse("Редкость: Редкий\nПолированные перчатки\n--------\n{ Суффикс (Уровень: 1) }\n+2 к уровню всех камней умений ближнего боя").unwrap();
+        market.rate(&league, &mut ru);
+        assert_eq!(ru.stats[0].tier, Some(1));
+        assert_eq!(ru.stats[0].rating.unwrap().badge, Badge::Diamond);
     }
 
     #[test]

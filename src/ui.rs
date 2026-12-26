@@ -1,6 +1,6 @@
 use crate::{
     config::{Binding, Corner, Currency, Settings, Theme, TradeMode},
-    item::{Item, Parser, Stat},
+    item::{Badge, Item, Parser, Stat},
     listings::{self, Request, Search, Sort, State},
     market::{Estimate, Market},
     platform::{self, Action, Bindings, Window},
@@ -41,6 +41,7 @@ pub struct Checker {
     fonts: HashSet<&'static str>,
     scout: Scout,
     market: Market,
+    market_updates: crate::market::updates::Watcher,
     leagues: Vec<League>,
     league_error: Option<String>,
     item: Option<Item>,
@@ -134,6 +135,9 @@ impl Checker {
             *bindings.lock().unwrap() = settings.shortcuts()?;
         }
         platform::listen(window.clone(), bindings.clone());
+        let mut market = Market::new();
+        market.select(&settings.league);
+        let market_updates = market.watch(&settings.league, ctx.clone());
         let app = Self {
             window,
             caption: (0, 0),
@@ -151,7 +155,8 @@ impl Checker {
             search: Search::new(ctx.clone()),
             sort: Sort::default(),
             scout: Scout::new(ctx.clone()),
-            market: Market::new(),
+            market,
+            market_updates,
             leagues: vec![],
             league_error: None,
             item: None,
@@ -205,10 +210,13 @@ impl Checker {
         self.error = None;
         self.clear_item();
         match self.parser.parse(text) {
-            Ok(item) => {
+            Ok(mut item) => {
                 if self.fonts.insert(item.language) {
                     add_font(&self.window.ctx, item.language);
                 }
+                let league = self.league().to_owned();
+                self.market.rate(&league, &mut item);
+                item.select_best();
                 self.item = Some(item);
                 self.exact_base = true;
                 self.sort = Sort::default();
@@ -251,6 +259,19 @@ impl Checker {
     }
 
     fn events(&mut self) {
+        while let Ok(league) = self.market_updates.ready.try_recv() {
+            if league == self.settings.league {
+                self.market.select(&league);
+                // Refresh the open item without resetting the user's filters or
+                // sending another request to Trade.
+                if let Some(item) = &mut self.item
+                    && item.rarity == "Rare"
+                {
+                    self.market.rate(&league, item);
+                    self.estimate = self.market.estimate(&league, item).ok();
+                }
+            }
+        }
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 Action::Checked(result) => {
@@ -359,6 +380,10 @@ impl Checker {
             return false;
         }
         *self.bindings.lock().unwrap() = shortcuts;
+        if self.settings.league != self.draft.league {
+            self.market.select(&self.draft.league);
+            self.market_updates.select(&self.draft.league);
+        }
         self.settings = self.draft.clone();
         self.error = None;
         true
@@ -705,7 +730,12 @@ impl Checker {
             ui.horizontal(|ui| {
                 ui.label(hint(&item.base));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(hint(self.league()));
+                    let label = ui.label(hint(self.league()));
+                    if item.rarity == "Rare"
+                        && let Some(date) = self.market.date(self.league())
+                    {
+                        label.on_hover_text(format!("Локальная база StashSage · {date}"));
+                    }
                 });
             });
         });
@@ -762,12 +792,16 @@ impl Checker {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 let compact = item.stats.len() > 7;
+                let badges = item
+                    .stats
+                    .iter()
+                    .any(|s| s.rating.is_some_and(|r| r.badge != Badge::None));
                 ui.spacing_mut().item_spacing.y = if compact { 1. } else { 3. };
                 ui.spacing_mut().interact_size.y = 20.;
                 ui.spacing_mut().button_padding.y = if compact { 0. } else { 2. };
                 for (i, stat) in item.stats.iter_mut().enumerate() {
                     ui.push_id(i, |ui| {
-                        stats_changed |= stat_row(ui, stat, p, compact);
+                        stats_changed |= stat_row(ui, stat, p, compact, badges);
                     });
                 }
                 if item.stats.is_empty() {
@@ -858,7 +892,43 @@ fn key_field(ui: &mut Ui, key: &mut String) {
     );
 }
 
-fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool) -> bool {
+fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
+    let paint = ui.painter();
+    let point = |x, y| center + vec2(x, y);
+    let polygon =
+        |points, color| paint.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    match badge {
+        Badge::Diamond => {
+            let left = point(-8., -2.);
+            let right = point(8., -2.);
+            let bottom = point(0., 7.);
+            let a = point(-4., -6.);
+            let b = point(4., -6.);
+            polygon(
+                vec![left, a, b, right, bottom],
+                Color32::from_rgb(70, 165, 247),
+            );
+            polygon(vec![left, a, b, right], Color32::from_rgb(154, 227, 255));
+            polygon(vec![a, b, center - vec2(0., 2.)], Color32::WHITE);
+            polygon(
+                vec![point(-3., -2.), point(3., -2.), bottom],
+                Color32::from_rgb(122, 219, 255),
+            );
+        }
+        Badge::Star => {
+            let vertex = |i: usize| {
+                let angle = std::f32::consts::PI * (i as f32 / 5. - 0.5);
+                center + egui::Vec2::angled(angle) * if i.is_multiple_of(2) { 8. } else { 3.8 }
+            };
+            for i in (1..11).step_by(2) {
+                polygon(vec![center, vertex(i), vertex(i + 1), vertex(i + 2)], GOLD);
+            }
+        }
+        Badge::None => {}
+    }
+}
+
+fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: bool) -> bool {
     let mut changed = false;
     let height = if compact { 20. } else { 23. };
     let fill = if stat.selected { p.active } else { p.card };
@@ -883,8 +953,26 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool) -> bool {
                     ui.painter()
                         .rect_filled(rect, 4., Color32::from_white_alpha(10));
                 }
+                let offset = if badges { 30. } else { 10. };
+                if let Some(rating) = stat.rating {
+                    draw_badge(ui, rect.left_center() + vec2(16., 0.), rating.badge);
+                }
+                let tier_width = if let Some(tier) = stat.tier {
+                    ui.painter().text(
+                        rect.right_center() - vec2(3., 0.),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("T{tier}"),
+                        egui::FontId::proportional(13.),
+                        if tier == 1 { GOLD } else { MUTED },
+                    );
+                    29.
+                } else {
+                    0.
+                };
                 let job = egui::text::LayoutJob {
-                    wrap: egui::text::TextWrapping::truncate_at_width(rect.width() - 12.),
+                    wrap: egui::text::TextWrapping::truncate_at_width(
+                        rect.width() - offset - tier_width - 2.,
+                    ),
                     ..egui::text::LayoutJob::simple_singleline(
                         stat.label.clone(),
                         egui::FontId::proportional(14.),
@@ -893,12 +981,44 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool) -> bool {
                 };
                 let line = ui.painter().layout_job(job);
                 ui.painter().galley(
-                    rect.left_center() + vec2(10., -line.size().y / 2.),
+                    rect.left_center() + vec2(offset, -line.size().y / 2.),
                     line,
                     color,
                 );
                 if response
-                    .on_hover_text(&stat.label)
+                    .on_hover_ui(|ui| {
+                        ui.label(&stat.label);
+                        if let Some(rating) = stat.rating
+                            && rating.badge != Badge::None
+                        {
+                            let title = match rating.badge {
+                                Badge::Diamond => "Особо ценный модификатор",
+                                _ => "Очень хороший модификатор",
+                            };
+                            ui.label(bold(title, 14., GOLD));
+                            ui.label(format!("№{} по важности в модели категории", rating.rank));
+                            ui.label(format!(
+                                "Объявлений с таким же значением или выше: {}",
+                                rating.count
+                            ));
+                        }
+                        if let Some(tier) = stat.tier {
+                            ui.label(if tier == 1 {
+                                "T1 · максимальный тир".into()
+                            } else {
+                                format!("Тир: T{tier}")
+                            });
+                        }
+                        if !stat.ranges.is_empty() {
+                            let ranges = stat
+                                .ranges
+                                .iter()
+                                .map(|(a, b)| format!("{a}–{b}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            ui.label(format!("Диапазон: {ranges}"));
+                        }
+                    })
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
