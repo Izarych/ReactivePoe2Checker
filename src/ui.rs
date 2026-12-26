@@ -13,10 +13,19 @@ use eframe::egui::{
     self, Align, Color32, Layout, RichText, Sense, Stroke, Ui, ViewportCommand, vec2,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::{collections::HashSet, sync::mpsc};
+use std::{
+    collections::HashSet,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
-const RING: &str = include_str!("../examples/ring.txt");
-const BELT: &str = include_str!("../examples/belt.txt");
+enum UpdateCheck {
+    Idle,
+    Background,
+    Manual,
+    Current(Instant),
+    Failed(String),
+}
 
 pub struct Checker {
     window: Window,
@@ -43,10 +52,9 @@ pub struct Checker {
     choosing_league: bool,
     quitting: bool,
     was_focused: bool,
-    checking: bool,
+    update_check: UpdateCheck,
     installing: bool,
     release: Option<update::Release>,
-    update_message: Option<String>,
 }
 
 fn add_font(ctx: &egui::Context, language: &str) {
@@ -149,10 +157,13 @@ impl Checker {
             choosing_league,
             quitting: false,
             was_focused: false,
-            checking: !demo,
+            update_check: if demo {
+                UpdateCheck::Idle
+            } else {
+                UpdateCheck::Background
+            },
             installing: false,
             release: None,
-            update_message: None,
         };
         if !demo {
             update::check(app.window.clone());
@@ -161,7 +172,7 @@ impl Checker {
             app.scout.fetch(None);
         }
         if demo {
-            app.inspect(RING);
+            app.inspect(include_str!("../examples/ring.txt"));
         }
         Ok(app)
     }
@@ -221,17 +232,18 @@ impl Checker {
         while let Ok(action) = self.actions.try_recv() {
             match action {
                 Action::Checked(result) => {
-                    self.checking = false;
-                    match result {
+                    let manual = matches!(self.update_check, UpdateCheck::Manual);
+                    self.update_check = match result {
                         Ok(Some(release)) => {
-                            self.update_message = None;
                             self.release = Some(release);
+                            UpdateCheck::Idle
                         }
-                        Ok(None) => {
-                            self.update_message = Some("Установлена последняя версия".into())
+                        Ok(None) if manual => {
+                            UpdateCheck::Current(Instant::now() + Duration::from_secs(4))
                         }
-                        Err(e) => self.update_message = Some(e),
-                    }
+                        Err(e) if manual => UpdateCheck::Failed(e),
+                        _ => UpdateCheck::Idle,
+                    };
                     continue;
                 }
                 Action::Downloaded(result) => {
@@ -453,6 +465,7 @@ impl Checker {
                 });
             });
         }
+        ui.add_space(6.);
         ui.label(bold("Оформление", 16., TEXT));
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 16.) / 3.;
@@ -477,7 +490,7 @@ impl Checker {
                 }
             }
         });
-        ui.add_space(2.);
+        ui.add_space(12.);
         ui.label(bold("Поиск по умолчанию", 16., TEXT));
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -499,11 +512,11 @@ impl Checker {
                 currency(ui, &mut self.draft.currency, ui.available_width());
             });
         });
-        ui.add_space(2.);
+        ui.add_space(12.);
         ui.label(bold("Горячие клавиши", 16., TEXT));
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 8.;
+            ui.spacing_mut().item_spacing.y = 10.;
             ui.horizontal(|ui| {
                 key_field(ui, &mut self.draft.check);
                 ui.label(bold("Проверить цену",14.,p.accent))
@@ -522,33 +535,39 @@ impl Checker {
                 self.draft.commands.push(Binding { keys: String::new(), command: "/".into() });
             }
         });
+    }
+
+    fn settings_footer(&mut self, ui: &mut Ui, p: Palette) {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.draft.autostart, "Запускать вместе с Windows");
             if self.release.is_none() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.checking {
-                        ui.spinner();
-                    } else if ui.button("Проверить обновления").clicked() {
-                        self.checking = true;
-                        self.update_message = None;
+                    let (label, enabled) = match self.update_check {
+                        UpdateCheck::Background => ("Проверить обновления", false),
+                        UpdateCheck::Manual => ("Проверяем…", false),
+                        UpdateCheck::Current(until) if until > Instant::now() => {
+                            ui.ctx().request_repaint_after(
+                                until.saturating_duration_since(Instant::now()),
+                            );
+                            ("Обновлений нет", false)
+                        }
+                        _ => ("Проверить обновления", true),
+                    };
+                    let check = egui::Button::new(label).min_size(vec2(172., 31.));
+                    if ui.add_enabled(enabled, check).clicked() {
+                        self.update_check = UpdateCheck::Manual;
                         update::check(self.window.clone());
                     }
                 });
             }
         });
-        if let Some(message) = &self.update_message {
-            ui.label(hint(message));
+        if let UpdateCheck::Failed(message) = &self.update_check {
+            ui.colored_label(GOLD, message);
         }
-        ui.horizontal(|ui| {
-            ui.label(hint("Без игры · Ctrl+V"))
-                .on_hover_text("Вставить описание предмета");
-            if ui.button("Кольцо").clicked() {
-                self.inspect(RING);
-            }
-            if ui.button("Headhunter").clicked() {
-                self.inspect(BELT);
-            }
-        });
+        ui.add_space(5.);
+        if button(ui, p, "Сохранить и свернуть", ui.available_width()) {
+            self.save();
+        }
     }
 
     fn preview(&self, ui: &mut Ui, item: &Item, p: Palette) {
@@ -936,12 +955,7 @@ impl eframe::App for Checker {
         if self.item.is_none() && !self.choosing_league && !self.installing {
             egui::TopBottomPanel::bottom("footer")
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(16))
-                .show(ctx, |ui| {
-                    if button(ui, p, "Сохранить и свернуть", ui.available_width())
-                    {
-                        self.save();
-                    }
-                });
+                .show(ctx, |ui| self.settings_footer(ui, p));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin {
