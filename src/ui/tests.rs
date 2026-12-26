@@ -5,6 +5,72 @@ use egui::{
     RawInput,
 };
 
+fn click_events(
+    output: &egui::FullOutput,
+    label: &str,
+    button: egui::PointerButton,
+    nth: usize,
+) -> [Vec<Event>; 2] {
+    let pos = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
+            _ => None,
+        })
+        .nth(nth)
+        .unwrap_or_else(|| panic!("Missing control: {label}"));
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    [
+        vec![Event::PointerMoved(pos), pointer(true)],
+        vec![pointer(false)],
+    ]
+}
+
+#[test]
+fn checking_again_replaces_the_offer_and_clears_stale_updates() {
+    let ctx = egui::Context::default();
+    let recheck = |state: &mut UpdateCheck| {
+        let frame = |state: &mut UpdateCheck, events| {
+            let mut requested = false;
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    requested |= state.check_button(ui);
+                });
+            });
+            (output, requested)
+        };
+        let (output, _) = frame(state, vec![]);
+        let [down, up] = click_events(&output, "Проверить обновления", Primary, 0);
+        frame(state, down);
+        assert!(frame(state, up).1);
+        assert!(matches!(state, UpdateCheck::Manual));
+    };
+
+    let mut state = UpdateCheck::Background;
+    state.finish(Ok(Some(update::tests::release("v0.2.1"))));
+    recheck(&mut state);
+    state.finish(Ok(Some(update::tests::release("v0.3.1"))));
+    assert!(
+        matches!(&state, UpdateCheck::Available(r) if r.version == semver::Version::new(0, 3, 1))
+    );
+    recheck(&mut state);
+    state.finish(Err("offline".into()));
+    assert!(matches!(state, UpdateCheck::Failed(_)));
+    recheck(&mut state);
+    state.finish(Ok(None));
+    assert!(matches!(state, UpdateCheck::Current(_)));
+}
+
 fn one_divine() -> listings::Price {
     serde_json::from_str(r#"{"amount":1,"currency":"divine"}"#).unwrap()
 }
@@ -39,6 +105,79 @@ fn divine_display_uses_the_same_rate_as_the_listings() {
 
 // Drive egui directly. No native windows, hooks, Trade requests or clipboard access.
 #[test]
+fn crafting_and_fracture_buttons_change_only_the_intended_filters() {
+    let ctx = egui::Context::default();
+    theme::fonts(&ctx);
+    Theme::Amethyst.apply(&ctx);
+    let p = Theme::Amethyst.palette();
+    let mut item = Parser::default()
+        .parse(include_str!("../../examples/vaal-mitts.txt"))
+        .unwrap();
+    let mut opts = trade::Filters::default();
+    let mut frame = |events| {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(450., 684.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.scope(|ui| filters::item(ui, &mut item, &mut opts, p));
+                    ui.scope(|ui| filters::properties(ui, &mut item, p));
+                    filters::modes(ui, &mut item, &mut opts, p);
+                });
+            },
+        );
+        (
+            out,
+            trade::query(&item, &opts, Currency::default(), TradeMode::default()),
+        )
+    };
+    let (out, original) = frame(vec![]);
+    let mut click = |label, nth| {
+        let [down, up] = click_events(&frame(vec![]).0, label, Primary, nth);
+        frame(down);
+        frame(up).1
+    };
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Обычное"))
+    );
+    let strict = click("Обычное", 1);
+    let rows = &strict["stats"][0]["filters"];
+    assert_eq!(rows[0]["id"], "explicit.stat_3299347043");
+    assert_eq!(rows[2]["id"], "fractured.stat_681332047");
+    assert_eq!(rows[2]["value"]["min"], 13.);
+    assert_eq!(click("Fractured", 0), original);
+    let craft = click("База для крафта", 0);
+    assert_eq!(
+        craft["filters"]["type_filters"]["filters"]["ilvl"]["min"],
+        80.
+    );
+    assert!(
+        craft["stats"][0]["filters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"].as_str().unwrap().starts_with("fractured."))
+    );
+    assert!(click("Не осквернено", 0)["filters"]["misc_filters"].is_null());
+    assert_eq!(click("Быстрая цена", 0), original);
+    assert!(
+        click("Снять все", 0)["stats"][0]["filters"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(click("Авто", 0), original);
+}
+
+#[test]
 fn price_check_controls_update_the_query_and_copy_the_seller() {
     let ctx = egui::Context::default();
     theme::fonts(&ctx);
@@ -70,8 +209,13 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
         let out = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 card(p).inner_margin(9).show(ui, |ui| {
+                    if filters::heading(ui, &item, &filters) {
+                        filters.whole_class = !filters.whole_class;
+                    }
                     filters::item(ui, &mut item, &mut filters, p);
                 });
+                ui.scope(|ui| filters::properties(ui, &mut item, p));
+                filters::modes(ui, &mut item, &mut filters, p);
                 listings_ui(ui, p, &state, &mut icons, &mut sort, &mut filters.listed);
             });
         });
@@ -82,25 +226,9 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
         // A popup needs one layout pass before its labels are painted.
         run(vec![]);
         let (out, _, _) = run(vec![]);
-        let pos = out
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + t.galley.size() / 2.)
-                }
-                _ => None,
-            })
-            .nth(nth)
-            .unwrap_or_else(|| panic!("Missing control: {label}"));
-        let pointer = |pressed| Event::PointerButton {
-            pos,
-            button,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        run(vec![Event::PointerMoved(pos), pointer(true)]);
-        run(vec![pointer(false)])
+        let [down, up] = click_events(&out, label, button, nth);
+        run(down);
+        run(up)
     };
     let quality =
         |q: &serde_json::Value| q["filters"]["type_filters"]["filters"]["quality"].clone();

@@ -165,13 +165,12 @@ impl Samples {
         let mut filters = Vec::new();
         let mut missing = item.details.iter().any(|s| s.selected);
         let mut original = true;
-        for stat in item
-            .stats
-            .iter()
-            .filter(|s| s.selected && s.id != "map_filters.map_tier")
-        {
+        for stat in item.selected_modifiers() {
+            if stat.id == "map_filters.map_tier" {
+                continue;
+            }
             original &= stat.min == stat.value && stat.max.is_none();
-            if let Some(id) = self.0.get(&stat.id) {
+            if let Some(id) = self.0.get(stat.id) {
                 filters.push((*id, stat.min, stat.max, stat.value.unwrap_or(1.0)));
             } else {
                 missing = true;

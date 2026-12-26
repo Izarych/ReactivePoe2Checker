@@ -21,6 +21,22 @@
     "requires": "Requires",
     "tier": "Waystone Tier",
     "corrupted": "Corrupted",
+    "twice_corrupted": "Twice Corrupted",
+    "mirrored": "Mirrored",
+    "aps": "Attacks per Second",
+    "crit": "Critical Hit Chance",
+    "physical": "Physical Damage",
+    "elemental": [
+      "Elemental Damage",
+      "Fire Damage",
+      "Cold Damage",
+      "Lightning Damage"
+    ],
+    "chaos": "Chaos Damage",
+    "prefix": "Prefix Modifier",
+    "suffix": "Suffix Modifier",
+    "fractured": "Fractured",
+    "implicit": "Implicit Modifier",
     "unidentified": "Unidentified"
   },
   {
@@ -45,6 +61,22 @@
     "requires": "Erfordert",
     "tier": "Wegsteinlevel",
     "corrupted": "Verderbt",
+    "twice_corrupted": "Doppelt verderbt",
+    "mirrored": "Gespiegelt",
+    "aps": "Angriffe pro Sekunde",
+    "crit": "Kritische Trefferchance",
+    "physical": "Physischer Schaden",
+    "elemental": [
+      "Elementarschaden",
+      "Feuerschaden",
+      "Kälteschaden",
+      "Blitzschaden"
+    ],
+    "chaos": "Chaosschaden",
+    "prefix": "Präfix-Modifikator",
+    "suffix": "Suffix-Modifikator",
+    "fractured": "Brüchig",
+    "implicit": "Impliziter Modifikator",
     "unidentified": "Nicht identifiziert"
   },
   {
@@ -69,6 +101,22 @@
     "requires": "Requiere",
     "tier": "Grado de la piedra guía",
     "corrupted": "Corrupto",
+    "twice_corrupted": "Doblemente corrupto",
+    "mirrored": "Reflejado",
+    "aps": "Ataques por segundo",
+    "crit": "Probabilidad de impacto crítico",
+    "physical": "Daño físico",
+    "elemental": [
+      "Daño elemental",
+      "Daño de fuego",
+      "Daño de hielo",
+      "Daño de rayo"
+    ],
+    "chaos": "Daño de caos",
+    "prefix": "Mod. de prefijo",
+    "suffix": "Mod. de sufijo",
+    "fractured": "fracturado",
+    "implicit": "Mod. implícito",
     "unidentified": "Sin identificar"
   },
   {
@@ -93,6 +141,22 @@
     "requires": "Prérequis",
     "tier": "Palier de Pierre de téléportation",
     "corrupted": "Corrompu",
+    "twice_corrupted": "Double Corruption",
+    "mirrored": "Reflété",
+    "aps": "Attaques par seconde",
+    "crit": "Chances de Touche critique",
+    "physical": "Dégâts Physiques",
+    "elemental": [
+      "Dégâts Élémentaires",
+      "Dégâts de feu",
+      "Dégâts de froid",
+      "Dégâts de foudre"
+    ],
+    "chaos": "Dégâts de Chaos",
+    "prefix": "Préfixe :",
+    "suffix": "Suffixe :",
+    "fractured": "Fissuré",
+    "implicit": "Modificateur Implicite",
     "unidentified": "Non identifié"
   },
   {
@@ -117,6 +181,22 @@
     "requires": "装備条件",
     "tier": "ウェイストーンティア",
     "corrupted": "コラプト状態",
+    "twice_corrupted": "ダブルコラプト状態",
+    "mirrored": "ミラー状態",
+    "aps": "秒間アタック回数",
+    "crit": "クリティカルヒット率",
+    "physical": "物理ダメージ",
+    "elemental": [
+      "元素ダメージ",
+      "火ダメージ",
+      "冷気ダメージ",
+      "雷ダメージ"
+    ],
+    "chaos": "混沌ダメージ",
+    "prefix": "プレフィックスモッド",
+    "suffix": "サフィックスモッド",
+    "fractured": "フラクチャー",
+    "implicit": "暗黙モッド",
     "unidentified": "未鑑定"
   },
   {
@@ -141,6 +221,22 @@
     "requires": "요구 사항",
     "tier": "경로석 등급",
     "corrupted": "타락",
+    "twice_corrupted": "두 번 타락",
+    "mirrored": "복제",
+    "aps": "초당 공격 횟수",
+    "crit": "치명타 명중 확률",
+    "physical": "물리 피해",
+    "elemental": [
+      "원소 피해",
+      "화염 피해",
+      "냉기 피해",
+      "번개 피해"
+    ],
+    "chaos": "카오스 피해",
+    "prefix": "접두어 속성 부여",
+    "suffix": "접미어 속성 부여",
+    "fractured": "분열된",
+    "implicit": "고정 속성 부여",
     "unidentified": "미확인"
   },
   {
@@ -165,6 +261,22 @@
     "requires": "Requer",
     "tier": "Nível da Pedra-guia",
     "corrupted": "Corrompido",
+    "twice_corrupted": "Corrompido Duas Vezes",
+    "mirrored": "Espelhado",
+    "aps": "Ataques por Segundo",
+    "crit": "Chance de Golpe Crítico",
+    "physical": "Dano Físico",
+    "elemental": [
+      "Dano Elemental",
+      "Dano de Fogo",
+      "Dano de Frio",
+      "Dano Elétrico"
+    ],
+    "chaos": "Dano de Caos",
+    "prefix": "Modificador de Prefixo",
+    "suffix": "Modificador de Sufixo",
+    "fractured": "Rompido:",
+    "implicit": "Modificador Implícito",
     "unidentified": "Sem Identificação"
   },
   {
@@ -189,6 +301,22 @@
     "requires": "Требуется",
     "tier": "Уровень путевого камня",
     "corrupted": "Осквернено",
+    "twice_corrupted": "Дважды осквернено",
+    "mirrored": "Отражено",
+    "aps": "Атак в секунду",
+    "crit": "Шанс крит. попадания",
+    "physical": "Физический урон",
+    "elemental": [
+      "Урон от стихий",
+      "Урон от огня",
+      "Урон от холода",
+      "Урон от молнии"
+    ],
+    "chaos": "Урон хаосом",
+    "prefix": "Префикс",
+    "suffix": "Суффикс",
+    "fractured": "Расколотое",
+    "implicit": "Собственное свойство",
     "unidentified": "Неопознано"
   },
   {
@@ -213,6 +341,22 @@
     "requires": "ต้องการ",
     "tier": "ระดับศิลานำทาง",
     "corrupted": "มีมลทิน",
+    "twice_corrupted": "มีมลทินคู่",
+    "mirrored": "ถูกสะท้อน",
+    "aps": "จำนวนครั้งการโจมตีต่อวินาที",
+    "crit": "โอกาสปะทะคริติคอล",
+    "physical": "ความเสียหายกายภาพ",
+    "elemental": [
+      "ความเสียหายธาตุ",
+      "ความเสียหายไฟ",
+      "ความเสียหายน้ำแข็ง",
+      "ความเสียหายสายฟ้า"
+    ],
+    "chaos": "ความเสียหายเคออส",
+    "prefix": "ม็อดพรีฟิกซ์",
+    "suffix": "ม็อดซัฟฟิกซ์",
+    "fractured": "แตกร้าว",
+    "implicit": "ม็อดแฝง",
     "unidentified": "ยังไม่ได้ตรวจสอบ"
   },
   {
@@ -237,6 +381,22 @@
     "requires": "需求",
     "tier": "換界石階級",
     "corrupted": "已汙染",
+    "twice_corrupted": "雙重 Corrupted",
+    "mirrored": "已複製",
+    "aps": "每秒攻擊次數",
+    "crit": "暴擊率",
+    "physical": "物理傷害",
+    "elemental": [
+      "元素傷害",
+      "火焰傷害",
+      "冰冷傷害",
+      "閃電傷害"
+    ],
+    "chaos": "混沌傷害",
+    "prefix": "前綴",
+    "suffix": "後綴",
+    "fractured": "已破裂",
+    "implicit": "固定詞綴",
     "unidentified": "未鑑定"
   }
 ]

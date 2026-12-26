@@ -1,0 +1,25 @@
+Item Class: Gloves
+Rarity: Rare
+Rune Touch
+Vaal Mitts
+--------
+Armour: 179
+--------
+Requires: Level 75
+--------
+Item Level: 80
+--------
+{ Fractured Prefix Modifier (Tier: 4) }
++90 to maximum Life
+{ Prefix Modifier (Tier: 1) }
+Adds 16 to 26 Physical Damage to Attacks
+{ Prefix Modifier (Tier: 3) }
+Adds 14 to 23 Cold damage to Attacks
+{ Fractured Suffix Modifier (Tier: 2) }
+13% increased Attack Speed
+{ Fractured Suffix Modifier (Tier: 3) }
+Gain 47 Life per enemy killed
+{ Suffix Modifier (Tier: 1) }
+18% increased Rarity of Items found
+--------
+Fractured Item

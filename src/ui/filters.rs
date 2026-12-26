@@ -1,15 +1,18 @@
 use crate::{
-    item::{ILVL, Item, QUALITY, Stat, TOTAL_RES},
+    item::{EMPTY_PREFIX, EMPTY_SUFFIX, ILVL, Item, Pricing, QUALITY, Stat, TOTAL_RES},
     theme::{GOLD, MUTED, Palette, TEXT, bold, hint},
     trade::Filters,
 };
 use eframe::egui::{self, Color32, RichText, Ui, vec2};
 
+pub(super) const CORRUPTED: Color32 = Color32::from_rgb(255, 96, 93);
+pub(super) const MOD: Color32 = Color32::from_rgb(168, 176, 255);
+
 pub(super) fn color(rarity: &str) -> Color32 {
     match rarity {
         "Unique" => Color32::from_rgb(242, 154, 87),
-        "Rare" => GOLD,
-        "Magic" => Color32::from_rgb(164, 176, 255),
+        "Rare" => Color32::from_rgb(255, 236, 133),
+        "Magic" => MOD,
         _ => TEXT,
     }
 }
@@ -21,7 +24,7 @@ fn chip(ui: &mut Ui, p: Palette, label: &str, width: f32, active: bool) -> egui:
         (p.bg, TEXT, p.edge)
     };
     ui.add_sized(
-        [width, 25.],
+        [width, 20.],
         egui::Button::new(bold(label, 13., text))
             .truncate()
             .fill(fill)
@@ -54,12 +57,12 @@ pub(super) fn value_label(stat: &Stat) -> String {
     }
 }
 
-fn stepper(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
+pub(super) fn stepper(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
     let quality = stat.id == QUALITY;
     let (name, suffix, width, button_width, tip) = if quality {
         ("Кач.", "%", 88., 20., "минимальное качество")
     } else {
-        ("iLvl", "", 79., 23., "минимальный iLvl")
+        ("iLvl", "", 88., 20., "минимальный iLvl")
     };
     let mut changed = false;
     ui.scope(|ui| {
@@ -92,127 +95,258 @@ fn stepper(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
     changed
 }
 
+pub(super) fn heading(ui: &mut Ui, item: &Item, filters: &Filters) -> bool {
+    let title = if filters.whole_class {
+        "Весь класс"
+    } else {
+        item.heading()
+    };
+    let text = bold(title, 19., color(filters.rarity(item)));
+    if item.category.is_none() || item.unique.is_some() {
+        ui.add(egui::Label::new(text).truncate())
+            .on_hover_text(&item.original);
+        return false;
+    }
+    let response = ui
+        .add(
+            egui::Label::new(text)
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.label(if filters.whole_class {
+                format!("Искать только {}", item.base)
+            } else {
+                "Нажмите для поиска по всему классу".into()
+            });
+            ui.separator();
+            ui.label(&item.original);
+        });
+    if response.hovered() {
+        ui.painter()
+            .hline(response.rect.x_range(), response.rect.bottom(), (1., GOLD));
+    }
+    response.clicked()
+}
+
 pub(super) fn item(ui: &mut Ui, item: &mut Item, filters: &mut Filters, p: Palette) -> bool {
     let mut changed = false;
-    let can_choose = matches!(item.rarity.as_str(), "Magic" | "Rare" | "Normal");
-    let level = item.details.iter().position(|s| s.id == ILVL);
-    ui.spacing_mut().item_spacing = vec2(5., 4.);
-    ui.spacing_mut().button_padding = vec2(5., 2.);
-    if item.category.is_some() || item.title != item.base || can_choose || level.is_some() {
+    ui.spacing_mut().item_spacing = vec2(5., 2.);
+    ui.spacing_mut().button_padding = vec2(5., 1.);
+    ui.spacing_mut().interact_size.y = 22.;
+    if item.filter_corruption() {
         ui.horizontal(|ui| {
-            let width = ui.available_width()
-                - if level.is_some() { 134. } else { 0. }
-                - if can_choose { 89. } else { 0. };
-            if item.category.is_some() {
-                let name = if filters.whole_class {
-                    "Весь класс"
-                } else {
-                    &item.base
-                };
-                let base = chip(ui, p, name, width, !filters.whole_class);
-                let tip = if filters.whole_class {
-                    format!("Искать только {}", item.base)
-                } else {
-                    format!("{}\nНажмите для поиска по всему классу", item.base)
-                };
-                if base.on_hover_text(tip).clicked() {
-                    filters.whole_class = !filters.whole_class;
-                    changed = true;
-                }
-            } else {
-                ui.add_sized([width, 25.], egui::Label::new(hint(&item.base)).truncate());
-            }
-            if can_choose {
+            if matches!(item.rarity.as_str(), "Magic" | "Rare" | "Normal") {
+                ui.label(hint("Редкость"));
                 let current = filters.rarity(item);
                 let selection = egui::ComboBox::from_id_salt("rarity")
-                    .width(84.)
+                    .width(95.)
                     .selected_text(bold(current, 14., color(current)))
                     .show_ui(ui, |ui| {
                         for rarity in ["Rare", "Magic", "Normal", "Any"] {
                             let text = RichText::new(rarity).color(color(rarity));
-                            if ui.selectable_label(current == rarity, text).clicked()
-                                && current != rarity
-                            {
+                            if ui.selectable_label(current == rarity, text).clicked() && current != rarity {
                                 return Some(rarity);
                             }
                         }
                         None
                     });
-                selection.response.on_hover_text(
-                    "Редкость на Trade. При выборе Magic или Normal снимаются фильтры модификаторов.",
-                );
+                selection.response.on_hover_text("При выборе Magic или Normal снимаются фильтры модификаторов.");
                 if let Some(rarity) = selection.inner.flatten() {
                     filters.set_rarity(item, rarity);
                     changed = true;
                 }
+            } else if item.unique.is_some() {
+                ui.add(egui::Label::new(hint(&item.base)).truncate());
             }
-            if let Some(i) = level {
-                changed |= stepper(ui, &mut item.details[i], p);
-            }
-        });
-    }
-
-    if item.details.iter().any(|s| s.id != ILVL) {
-        let mut use_total = false;
-        // Keep both defences, level, sockets and resists on one line on hybrid gear.
-        let compact = item
-            .details
-            .iter()
-            .filter(|s| !matches!(s.id.as_str(), ILVL | QUALITY))
-            .count()
-            >= 5;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().interact_size.y = 20.;
-            ui.spacing_mut().item_spacing.x = if compact { 3. } else { 4. };
-            ui.spacing_mut().button_padding.x = if compact { 2. } else { 3. };
-            if let Some(quality) = item.details.iter_mut().find(|s| s.id == QUALITY) {
-                changed |= stepper(ui, quality, p);
-            }
-            for stat in &mut item.details {
-                let name = match stat.id.as_str() {
-                    "equipment_filters.ev" => "Укл.",
-                    "equipment_filters.ar" if compact => "Бр.",
-                    "equipment_filters.ar" => "Броня",
-                    "equipment_filters.es" => "ЭЩ",
-                    "equipment_filters.rune_sockets" if compact => "Гн.",
-                    "equipment_filters.rune_sockets" => "Гнёзда",
-                    "req_filters.lvl" if compact => "Ур.",
-                    "req_filters.lvl" => "Треб. ур.",
-                    TOTAL_RES => "Σ рез.",
-                    _ => continue,
-                };
-                let suffix = if stat.id == TOTAL_RES { "%" } else { "" };
-                let label = format!("{name} {}{suffix}", value_label(stat));
-                let text = if stat.selected {
-                    p.accent
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let active = !filters.any_corruption;
+                let (name, tint) = if item.corrupted { ("Corrupted", CORRUPTED) } else { ("Не осквернено", MOD) };
+                let label = bold(name, 13., tint);
+                let button = egui::Button::new(if active { label } else { label.strikethrough() })
+                    .fill(if active { p.active } else { p.bg })
+                    .stroke((1., if active {tint.gamma_multiply(0.65)} else {p.edge}));
+                let tip = if !active {
+                    "Любое осквернение. Нажмите, чтобы снова искать как у предмета."
+                } else if item.corrupted {
+                    "Только осквернённые предметы. Нажмите, чтобы снять ограничение."
+                } else if item.pricing == Pricing::Craft {
+                    "Можно изменить: без осквернения, отражения и освящения. Нажмите, чтобы снять ограничение."
                 } else {
-                    Color32::from_rgb(201, 204, 217)
+                    "Только неосквернённые предметы. Нажмите, чтобы снять ограничение."
                 };
-                let button = ui
-                    .add(
-                        egui::Button::new(bold(label, 12., text))
-                            .fill(if stat.selected { p.active } else { p.bg })
-                            .stroke(egui::Stroke::new(
-                                1_f32,
-                                if stat.selected { p.accent } else { p.edge },
-                            )),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(format!("{}\nПравая кнопка — задать диапазон", stat.label));
-                let mut edited = button.clicked();
-                if edited {
-                    stat.selected = !stat.selected;
+                if ui.add_sized([132., 22.], button).on_hover_text(tip).clicked() {
+                    filters.any_corruption = active;
+                    changed = true;
                 }
-                edited |= range_menu(&button, stat);
-                use_total |= edited && stat.id == TOTAL_RES && stat.selected;
-                changed |= edited;
-            }
+                if !active { ui.label(hint("Любое")); }
+            });
         });
-        if use_total {
-            item.use_total_resistance();
-        }
     }
     changed
+}
+
+pub(super) fn properties(ui: &mut Ui, item: &mut Item, p: Palette) -> bool {
+    let mut changed = false;
+    ui.spacing_mut().item_spacing = vec2(4., 2.);
+    ui.spacing_mut().button_padding = vec2(3., 0.);
+    ui.spacing_mut().interact_size.y = 19.;
+    let mut use_total = false;
+    let badges = item.stats.iter().any(|s| {
+        s.rating
+            .is_some_and(|r| r.badge != crate::item::Badge::None)
+    });
+    for stat in item
+        .details
+        .iter_mut()
+        .filter(|s| !matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX))
+        .chain(&mut item.stats)
+    {
+        let edited = ui
+            .push_id(egui::Id::new(&stat.id), |ui| {
+                super::stat_row(ui, stat, p, badges)
+            })
+            .inner;
+        use_total |= edited && stat.id == TOTAL_RES && stat.selected;
+        changed |= edited;
+    }
+    for stat in item
+        .details
+        .iter_mut()
+        .filter(|s| matches!(s.id.as_str(), EMPTY_PREFIX | EMPTY_SUFFIX))
+    {
+        changed |= ui
+            .push_id(egui::Id::new(&stat.id), |ui| {
+                super::stat_row(ui, stat, p, false)
+            })
+            .inner;
+    }
+    if use_total {
+        item.use_total_resistance();
+    }
+    if !item.unmatched.is_empty() {
+        ui.label(hint(format!("Вне фильтров: {}", item.unmatched.len())))
+            .on_hover_text(item.unmatched.join("\n"));
+    }
+    changed
+}
+
+pub(super) fn modes(
+    ui: &mut Ui,
+    item: &mut Item,
+    filters: &mut Filters,
+    p: Palette,
+) -> (bool, bool) {
+    let mut run = false;
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.;
+        ui.spacing_mut().button_padding = vec2(6., 2.);
+        if item.can_craft() {
+            let width = (ui.available_width() - 150.) / 2.;
+            for (mode, name, tip) in [
+                (
+                    Pricing::Craft,
+                    "База для крафта",
+                    "База, редкость, минимальный iLvl и закреплённые свойства",
+                ),
+                (
+                    Pricing::Quick,
+                    "Быстрая цена",
+                    "До трёх важных свойств, без требования Fractured",
+                ),
+            ] {
+                if chip(ui, p, name, width, item.pricing == mode)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    filters.preset(item, Some(mode));
+                    run = true;
+                }
+            }
+        } else {
+            ui.label(bold("Свойства", 14., TEXT));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("Снять все").clicked() {
+                item.stats
+                    .iter_mut()
+                    .chain(&mut item.details)
+                    .for_each(|s| s.selected = false);
+                filters.any_corruption = true;
+                reset = true;
+            }
+            if ui
+                .button("Авто")
+                .on_hover_text("Вернуть базу, редкость, осквернение и автоматический выбор свойств")
+                .clicked()
+            {
+                filters.preset(item, None);
+                run = true;
+            }
+        });
+    });
+    (run || reset, run)
+}
+
+fn bound(ui: &mut Ui, stat: &mut Stat, lower: bool, inline: bool) -> bool {
+    let (limits, decimals) = match stat.id.as_str() {
+        ILVL | "req_filters.lvl" => (1.0..=100.0, 0),
+        QUALITY => (0.0..=100.0, 0),
+        EMPTY_PREFIX | EMPTY_SUFFIX => (0.0..=3.0, 0),
+        "equipment_filters.rune_sockets" => (0.0..=10.0, 0),
+        _ => (-1e8..=1e8, 2),
+    };
+    let (field, other, name) = if lower {
+        (&mut stat.min, &mut stat.max, "мин.")
+    } else {
+        (&mut stat.max, &mut stat.min, "макс.")
+    };
+    let size = if inline { [50., 20.] } else { [82., 24.] };
+    let mut v = field.or(*other).or(stat.value).unwrap_or_default();
+    let set = if field.is_some() {
+        let speed = match stat.id.as_str() {
+            "equipment_filters.aps" => 0.01,
+            "equipment_filters.crit" => 0.1,
+            _ => 1.,
+        };
+        let edit = egui::DragValue::new(&mut v)
+            .range(limits)
+            .max_decimals(decimals)
+            .suffix(if stat.id == QUALITY { "%" } else { "" })
+            .speed(speed);
+        ui.add_sized(size, edit).changed()
+    } else {
+        let label = if inline {
+            hint(name)
+        } else {
+            RichText::new("Задать")
+        };
+        ui.add_sized(size, egui::Button::new(label)).clicked()
+    };
+    if set {
+        if decimals == 0 {
+            v = v.round();
+        }
+        *field = Some(v);
+        if other.is_some_and(|x| if lower { x < v } else { x > v }) {
+            *other = Some(v);
+        }
+        stat.selected = true;
+    }
+    set
+}
+
+pub(super) fn bounds(ui: &mut Ui, stat: &mut Stat, p: Palette) -> bool {
+    if stat.value.is_none() {
+        return false;
+    }
+    ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
+    ui.visuals_mut().override_text_color = Some(if stat.selected { p.accent } else { MUTED });
+    let min_changed = bound(ui, stat, true, true);
+    let max_changed = bound(ui, stat, false, true);
+    min_changed || max_changed
 }
 
 pub(super) fn range_menu(response: &egui::Response, stat: &mut Stat) -> bool {
@@ -248,46 +382,14 @@ pub(super) fn range_menu(response: &egui::Response, stat: &mut Stat) -> bool {
                     }
                 });
             }
-            let (limits, decimals) = match stat.id.as_str() {
-                ILVL | "req_filters.lvl" => (1.0..=100.0, 0),
-                QUALITY => (0.0..=100.0, 0),
-                _ => (-1e8..=1e8, 2),
-            };
-            for lower in [true, false] {
-                let (field, other, label) = if lower {
-                    (&mut stat.min, &mut stat.max, "Минимум")
-                } else {
-                    (&mut stat.max, &mut stat.min, "Максимум")
-                };
+            for (lower, label) in [(true, "Минимум"), (false, "Максимум")] {
                 ui.horizontal(|ui| {
                     ui.add_sized(
                         [83., 23.],
                         egui::Label::new(RichText::new(label).color(MUTED)),
                     );
-                    // Adding the second bound must preserve the first, even after
-                    // the user has stepped past the item's original roll.
-                    let mut v = field.or(*other).or(stat.value).unwrap_or_default();
-                    let set = if field.is_some() {
-                        let edit = egui::DragValue::new(&mut v)
-                            .range(limits.clone())
-                            .max_decimals(decimals)
-                            .suffix(if quality { "%" } else { "" })
-                            .speed(1.);
-                        ui.add_sized([82., 24.], edit).changed()
-                    } else {
-                        ui.add_sized([82., 24.], egui::Button::new("Задать"))
-                            .clicked()
-                    };
-                    if set {
-                        if decimals == 0 {
-                            v = v.round();
-                        }
-                        *field = Some(v);
-                        if other.is_some_and(|x| if lower { x < v } else { x > v }) {
-                            *other = Some(v);
-                        }
-                        changed = true;
-                    }
+                    changed |= bound(ui, stat, lower, false);
+                    let field = if lower { &mut stat.min } else { &mut stat.max };
                     if field.is_some()
                         && ui
                             .small_button("×")

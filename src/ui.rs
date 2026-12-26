@@ -1,6 +1,6 @@
 use crate::{
     config::{Binding, Corner, Currency, Settings, Theme, TradeMode},
-    item::{Badge, Item, Parser, Stat},
+    item::{Badge, ILVL, Item, Parser, Pricing, QUALITY, Stat},
     listings::{self, Request, Search, Sort, State},
     market::{Estimate, Market},
     platform::{self, Action, Bindings, Window},
@@ -29,6 +29,51 @@ enum UpdateCheck {
     Manual,
     Current(Instant),
     Failed(String),
+    Available(update::Release),
+    Installing,
+}
+
+impl UpdateCheck {
+    fn checking(&self) -> bool {
+        matches!(self, Self::Manual | Self::Background)
+    }
+
+    fn available(&self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+
+    fn installing(&self) -> bool {
+        matches!(self, Self::Installing)
+    }
+
+    fn check_button(&mut self, ui: &mut Ui) -> bool {
+        let (label, enabled) = match self {
+            Self::Background | Self::Manual => ("Проверяем…", false),
+            Self::Current(until) if *until > Instant::now() => {
+                ui.ctx()
+                    .request_repaint_after(until.saturating_duration_since(Instant::now()));
+                ("Обновлений нет", false)
+            }
+            Self::Installing => return false,
+            _ => ("Проверить обновления", true),
+        };
+        let button = egui::Button::new(label).min_size(vec2(172., 31.));
+        if ui.add_enabled(enabled, button).clicked() {
+            *self = Self::Manual;
+            return true;
+        }
+        false
+    }
+
+    fn finish(&mut self, result: Result<Option<update::Release>, String>) {
+        let manual = matches!(self, Self::Manual);
+        *self = match result {
+            Ok(Some(release)) => Self::Available(release),
+            Ok(None) if manual => Self::Current(Instant::now() + Duration::from_secs(4)),
+            Err(error) if manual => Self::Failed(error),
+            _ => Self::Idle,
+        };
+    }
 }
 
 pub struct Checker {
@@ -62,8 +107,6 @@ pub struct Checker {
     quitting: bool,
     was_focused: bool,
     update_check: UpdateCheck,
-    installing: bool,
-    release: Option<update::Release>,
 }
 
 fn add_font(ctx: &egui::Context, language: &str) {
@@ -184,10 +227,8 @@ impl Checker {
             quitting: false,
             was_focused: false,
             update_check: UpdateCheck::Background,
-            installing: false,
-            release: None,
         };
-        update::check(app.window.clone());
+        update::check(app.window.clone(), true);
         if !start_hidden {
             app.scout.fetch(None);
         }
@@ -216,6 +257,18 @@ impl Checker {
         self.item = None;
         self.quote = None;
         self.estimate = None;
+    }
+
+    fn open_settings(&mut self) {
+        self.window.position(None);
+        self.clear_item();
+        self.error = None;
+        // A release found on startup can be hours old when the tray is opened.
+        if !self.choosing_league && !self.update_check.checking() && !self.update_check.installing()
+        {
+            self.update_check = UpdateCheck::Background;
+            update::check(self.window.clone(), false);
+        }
     }
 
     fn inspect(&mut self, text: &str) {
@@ -289,36 +342,27 @@ impl Checker {
         }
         while let Ok(action) = self.actions.try_recv() {
             match action {
-                Action::Checked(result) => {
-                    let manual = matches!(self.update_check, UpdateCheck::Manual);
-                    self.update_check = match result {
-                        Ok(Some(release)) => {
-                            self.release = Some(release);
-                            UpdateCheck::Idle
-                        }
-                        Ok(None) if manual => {
-                            UpdateCheck::Current(Instant::now() + Duration::from_secs(4))
-                        }
-                        Err(e) if manual => UpdateCheck::Failed(e),
-                        _ => UpdateCheck::Idle,
-                    };
+                Action::Checked { result, .. } => {
+                    self.update_check.finish(result);
                     continue;
                 }
                 Action::Downloaded(result) => {
-                    self.installing = false;
                     match result.and_then(|ready| ready.install().map_err(|e| e.to_string())) {
                         Ok(()) => {
                             self.quitting = true;
                             self.window.ctx.send_viewport_cmd(ViewportCommand::Close);
                             return;
                         }
-                        Err(e) => self.error = Some(format!("Не удалось обновить приложение: {e}")),
+                        Err(e) => {
+                            self.update_check =
+                                UpdateCheck::Failed(format!("Не удалось обновить приложение: {e}"))
+                        }
                     }
                     continue;
                 }
                 _ => {}
             }
-            if self.installing && !matches!(action, Action::Quit) {
+            if self.update_check.installing() && !matches!(action, Action::Quit) {
                 continue;
             }
             self.start_hidden = false;
@@ -330,11 +374,7 @@ impl Checker {
                 self.scout.fetch(None);
             }
             match action {
-                Action::Settings => {
-                    self.window.position(None);
-                    self.clear_item();
-                    self.error = None;
-                }
+                Action::Settings => self.open_settings(),
                 Action::Text(text) => self.inspect(&text),
                 Action::Error(e) => {
                     self.window.position(None);
@@ -346,7 +386,7 @@ impl Checker {
                     self.window.ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
                 }
-                Action::Checked(_) | Action::Downloaded(_) => unreachable!(),
+                Action::Checked { .. } | Action::Downloaded(_) => unreachable!(),
             }
         }
         while let Ok(event) = self.scout.events.try_recv() {
@@ -504,7 +544,7 @@ impl Checker {
             ui.label(bold("POE 2", 11., p.accent));
             let mut caption_end = None;
             if self.item.is_some() {
-                let width = (ui.available_width() - if self.release.is_some() {211.} else {135.}).max(0.);
+                let width = (ui.available_width() - if self.update_check.available() {211.} else {135.}).max(0.);
                 if width > 50. {
                     // HTCAPTION intercepts mouse moves. Leave the league in the client
                     // area so Windows delivers the hover needed for its database date.
@@ -528,11 +568,10 @@ impl Checker {
                     self.window.hide();
                 }
                 if self.item.is_some() {
-                    let label = if self.release.is_some() { "Настройки · Обновление" } else { "Настройки" };
+                    let label = if self.update_check.available() { "Настройки · Обновление" } else { "Настройки" };
                     let settings = ui.button(label);
                     if settings.clicked() {
-                        self.clear_item();
-                        self.window.position(None);
+                        self.open_settings();
                     }
                     caption_end.unwrap_or(settings.rect.left())
                 } else {
@@ -549,7 +588,8 @@ impl Checker {
         if let Some(error) = &self.error {
             ui.colored_label(GOLD, error);
         }
-        if let Some(release) = self.release.clone() {
+        if let UpdateCheck::Available(release) = &self.update_check {
+            let mut install = false;
             card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -559,10 +599,7 @@ impl Checker {
                         p.accent,
                     ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, p, "Обновить", 112.) && self.persist() {
-                            self.installing = true;
-                            update::download(self.window.clone(), release.clone());
-                        }
+                        install = button(ui, p, "Обновить", 112.);
                     });
                 });
                 ui.collapsing("Что нового", |ui| {
@@ -578,6 +615,13 @@ impl Checker {
                     }
                 });
             });
+            if install {
+                let offered = release.version.clone();
+                if self.persist() {
+                    self.update_check = UpdateCheck::Installing;
+                    update::download_latest(self.window.clone(), offered);
+                }
+            }
         }
         ui.add_space(2.);
         ui.label(bold("Оформление", 16., TEXT));
@@ -669,26 +713,11 @@ impl Checker {
     fn settings_footer(&mut self, ui: &mut Ui, p: Palette) {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.draft.autostart, "Запускать вместе с Windows");
-            if self.release.is_none() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (label, enabled) = match self.update_check {
-                        UpdateCheck::Background => ("Проверить обновления", false),
-                        UpdateCheck::Manual => ("Проверяем…", false),
-                        UpdateCheck::Current(until) if until > Instant::now() => {
-                            ui.ctx().request_repaint_after(
-                                until.saturating_duration_since(Instant::now()),
-                            );
-                            ("Обновлений нет", false)
-                        }
-                        _ => ("Проверить обновления", true),
-                    };
-                    let check = egui::Button::new(label).min_size(vec2(172., 31.));
-                    if ui.add_enabled(enabled, check).clicked() {
-                        self.update_check = UpdateCheck::Manual;
-                        update::check(self.window.clone());
-                    }
-                });
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.update_check.check_button(ui) {
+                    update::check(self.window.clone(), false);
+                }
+            });
         });
         if let UpdateCheck::Failed(message) = &self.update_check {
             ui.colored_label(GOLD, message);
@@ -706,7 +735,11 @@ impl Checker {
             .iter()
             .find(|l| l.value == league && l.base_currency_api_id == "exalted")
             .and_then(|l| l.divine_price);
-        let unchanged = self.filters.rarity(item) == item.rarity;
+        // The local sample does not distinguish craftable or fractured bases.
+        let unchanged = self.filters.rarity(item) == item.rarity
+            && item.pricing != Pricing::Craft
+            && !item.stats.iter().any(|s| s.selected && s.fractured_only)
+            && !(item.corrupted && !self.filters.any_corruption);
         let (label, tip) = if let State::Done(rows) = &self.search.state
             && let Some(label) = listing_price(rows, false)
         {
@@ -765,8 +798,9 @@ impl Checker {
         let mut stats_changed = false;
         let mut filters_changed = false;
         ui.spacing_mut().item_spacing.y = 5.;
-        card(p).inner_margin(9).show(ui, |ui| {
+        card(p).inner_margin(7).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.;
             let item = self.item.as_ref().unwrap();
             ui.horizontal(|ui| {
                 let width = ui.available_width() - 155.;
@@ -775,80 +809,38 @@ impl Checker {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.set_width(width);
-                        ui.add(
-                            egui::Label::new(bold(&item.title, 19., filters::color(&item.rarity)))
-                                .truncate(),
-                        )
-                        .on_hover_text(&item.original);
+                        stats_changed = filters::heading(ui, item, &self.filters);
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     self.preview(ui, item, p)
                 });
             });
+            if stats_changed {
+                self.filters.whole_class = !self.filters.whole_class;
+            }
             stats_changed |= filters::item(ui, self.item.as_mut().unwrap(), &mut self.filters, p);
         });
         let item = self.item.as_mut().unwrap();
         let mut relax = false;
-        let mut run = false;
-        ui.horizontal(|ui| {
-            ui.label(bold("Свойства", 15., TEXT));
-            if ui
-                .small_button("Авто")
-                .on_hover_text("Вернуть редкость и значения предмета, выбрать важные свойства и запустить поиск")
-                .clicked()
-            {
-                item.select_best();
-                self.filters.rarity = None;
-                stats_changed = true;
-                run = true;
-            }
-            if ui.small_button("Снять все").clicked() {
-                item.stats.iter_mut().for_each(|s| s.selected = false);
-                item.details.iter_mut().for_each(|s| s.selected = false);
-                stats_changed = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(hint(if item.stats.iter().any(|s| s.max.is_some()) {"Диапазон"} else {"Минимум"}));
-                if !item.unmatched.is_empty() {
-                    ui.add(
-                        egui::Label::new(hint(format!("Вне фильтров: {}", item.unmatched.len())))
-                            .truncate(),
-                    )
-                    .on_hover_text(item.unmatched.join("\n"));
-                }
-            });
-        });
-        // Reserve space for the controls and at least three offers on a normal window.
-        // Fit full rows before showing a scrollbar, including when detail chips wrap.
-        let compact = item.stats.len() >= 6;
-        let gap = if compact { 2. } else { 3. };
-        let pitch = if compact { 28. } else { 32. };
-        let visible = ((ui.available_height() - 232. + gap) / pitch)
-            .floor()
-            .max(2.);
-        let max_height = visible * pitch - gap;
+        // Keep the search presets and a few listings visible on short screens.
+        let remaining = ui.available_height();
+        let reserved = if remaining >= 475. { 250. } else { 201. };
+        let visible = ((remaining - reserved + 2.) / 24.).floor().max(3.);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            dormant_handle_opacity: 0.4,
+            ..egui::style::ScrollStyle::thin()
+        };
         egui::ScrollArea::vertical()
-            .id_salt(("stats", &item.title))
-            .max_height(max_height)
+            .id_salt(("stats", &item.original))
+            .max_height(visible * 24. - 2.)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let badges = item
-                    .stats
-                    .iter()
-                    .any(|s| s.rating.is_some_and(|r| r.badge != Badge::None));
-                ui.spacing_mut().item_spacing.y = gap;
-                ui.spacing_mut().interact_size.y = 20.;
-                ui.spacing_mut().button_padding.y = if compact { 0. } else { 2. };
-                for (i, stat) in item.stats.iter_mut().enumerate() {
-                    ui.push_id(i, |ui| {
-                        stats_changed |= stat_row(ui, stat, p, compact, badges);
-                    });
-                }
-                if item.stats.is_empty() {
-                    ui.label(hint("Поиск по названию"));
-                }
+                stats_changed |= filters::properties(ui, item, p);
             });
+        let (mode_changed, mut run) = filters::modes(ui, item, &mut self.filters, p);
+        stats_changed |= mode_changed;
         ui.horizontal(|ui| {
             ui.spacing_mut().button_padding.x = 6.;
             ui.spacing_mut().item_spacing.x = 6.;
@@ -1005,23 +997,31 @@ fn draw_badge(ui: &Ui, center: egui::Pos2, badge: Badge) {
     }
 }
 
-fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: bool) -> bool {
+fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, badges: bool) -> bool {
     let mut changed = false;
-    let height = if compact { 22. } else { 23. };
+    let height = 20.;
+    let detail = stat.id.contains("_filters.") || stat.id.starts_with("pseudo.");
+    let stepper = matches!(stat.id.as_str(), ILVL | QUALITY);
+    let fracture = stat.can_toggle_fracture();
     let fill = if stat.selected { p.active } else { p.card };
-    let color = if stat.selected {
-        Color32::WHITE
+    let color = if fracture {
+        GOLD
+    } else if stat.selected {
+        TEXT
+    } else if detail {
+        Color32::from_rgb(205, 209, 224)
     } else {
-        Color32::from_rgb(204, 207, 222)
+        filters::MOD
     };
     egui::Frame::new()
         .fill(fill)
         .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(3, if compact { 2 } else { 3 }))
+        .inner_margin(egui::Margin::symmetric(3, 1))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let width = ui.available_width() - 74.;
+                let controls = if stepper { 136. } else if fracture { 186. } else if stat.value.is_some() { 108. } else { 0. };
+                let width = ui.available_width() - controls;
                 let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
                 if stat.selected {
                     let bar = egui::Rect::from_center_size(
@@ -1034,12 +1034,12 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                     ui.painter()
                         .rect_filled(rect, 4., Color32::from_white_alpha(10));
                 }
-                let offset = if badges { 30. } else { 10. };
+                let offset = if badges && !detail { 28. } else { 8. };
                 if let Some(rating) = stat.rating {
                     draw_badge(ui, rect.left_center() + vec2(16., 0.), rating.badge);
                 }
                 let tiers = if stat.parts.is_empty() {
-                    stat.tier.map(|tier| format!("T{tier}"))
+                    stat.tier.map(|tier| format!("{}{tier}", stat.affix.unwrap_or('T')))
                 } else {
                     let parts = stat
                         .parts
@@ -1062,14 +1062,25 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                 } else {
                     0.
                 };
+                let label = match stat.id.as_str() {
+                    ILVL => format!("Уровень предмета: {}", stat.value.unwrap_or_default()),
+                    QUALITY => format!("Качество: {}%", stat.value.unwrap_or_default()),
+                    "req_filters.lvl" => format!("Требуемый уровень: {}", stat.value.unwrap_or_default()),
+                    "equipment_filters.rune_sockets" => format!("Гнёзда: {}", stat.value.unwrap_or_default()),
+                    "equipment_filters.ar" => format!("Броня: {}", stat.value.unwrap_or_default()),
+                    "equipment_filters.ev" => format!("Уклонение: {}", stat.value.unwrap_or_default()),
+                    "equipment_filters.es" => format!("Энергетический щит: {}", stat.value.unwrap_or_default()),
+                    crate::item::TOTAL_RES => format!("Сумма стихийных сопротивлений: {}%", stat.value.unwrap_or_default()),
+                    _ => stat.label.trim_end_matches(" (fractured)").trim_end_matches(" (implicit)").to_owned(),
+                };
                 let job = egui::text::LayoutJob {
                     wrap: egui::text::TextWrapping::truncate_at_width(
                         rect.width() - offset - tier_width - 2.,
                     ),
                     ..egui::text::LayoutJob::simple_singleline(
-                        stat.label.clone(),
+                        label,
                         egui::FontId::new(
-                            14.,
+                            13.5,
                             if stat.selected {
                                 egui::FontFamily::Name("semibold".into())
                             } else {
@@ -1135,39 +1146,44 @@ fn stat_row(ui: &mut Ui, stat: &mut Stat, p: Palette, compact: bool, badges: boo
                     stat.selected = !stat.selected;
                     changed = true;
                 }
-                if stat.max.is_some() {
-                    let button = ui.add_sized(
-                        [65., height],
-                        egui::Button::new(hint(filters::value_label(stat)))
-                            .truncate()
-                            .fill(p.bg),
-                    );
-                    if button.clicked() {
-                        stat.selected = !stat.selected;
-                        changed = true;
-                    }
-                    changed |= filters::range_menu(&button, stat);
-                } else if let Some(min) = &mut stat.min {
-                    ui.visuals_mut().widgets.inactive.weak_bg_fill = p.bg;
-                    ui.visuals_mut().override_text_color =
-                        Some(if stat.selected { p.accent } else { MUTED });
-                    let field = egui::DragValue::new(min)
-                        .range(-1e8..=1e8)
-                        .speed(1.)
-                        .max_decimals(2);
-                    if ui.add_sized([65., height], field).changed() {
+                if fracture {
+                    let (name, tint) = if stat.fractured_only { ("Fractured", GOLD) } else { ("Обычное", filters::MOD) };
+                    let button = egui::Button::new(bold(name, 12., tint))
+                        .fill(p.bg)
+                        .stroke((1., if stat.fractured_only {GOLD.gamma_multiply(0.65)} else {p.edge}));
+                    if ui.add_sized([74., height], button)
+                        .on_hover_text(if stat.fractured_only {
+                            "Только закреплённое свойство. Нажмите для обычного поиска без требования Fractured."
+                        } else {
+                            "Свойство на предмете закреплено. Нажмите, чтобы искать только Fractured."
+                        }).clicked() {
+                        stat.fractured_only = !stat.fractured_only;
                         stat.selected = true;
                         changed = true;
                     }
                 }
+                changed |= if stepper {
+                    filters::stepper(ui, stat, p)
+                } else {
+                    filters::bounds(ui, stat, p)
+                };
             });
         });
     changed
 }
 
-fn columns(rect: egui::Rect) -> [egui::Rect; 5] {
+fn columns(rect: egui::Rect, weapon: bool) -> [egui::Rect; 6] {
     let mut left = rect.left() + 6.;
-    [78., 39., 39., (rect.width() - 292.).max(40.), 116.].map(|width| {
+    let dps = if weapon { 49. } else { 0. };
+    [
+        74.,
+        34.,
+        39.,
+        dps,
+        (rect.width() - 275. - dps).max(40.),
+        116.,
+    ]
+    .map(|width| {
         let cell =
             egui::Rect::from_min_size(egui::pos2(left, rect.top()), vec2(width, rect.height()));
         left += width;
@@ -1219,7 +1235,11 @@ fn listings_ui(
         });
     });
     match state {
-        State::Idle => {}
+        State::Idle => {
+            ui.label(hint(
+                "Фильтры изменены. Нажмите «Поиск», чтобы обновить цены.",
+            ));
+        }
         State::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -1237,27 +1257,32 @@ fn listings_ui(
             let icons = icons.get_or_insert_with(|| CurrencyIcons::new(ui.ctx()));
             let now = chrono::Utc::now();
             ui.spacing_mut().item_spacing.y = 2.;
-            table_header(ui, p, sort);
+            let weapon = rows.prices.iter().any(|price| price.dps.is_some());
+            table_header(ui, p, sort, weapon);
             egui::ScrollArea::vertical()
                 .id_salt(("listings", &rows.id))
+                .min_scrolled_height(28.)
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(4., 1.);
                     ui.spacing_mut().interact_size.y = 23.;
                     for (i, price) in rows.prices.iter().enumerate() {
-                        offer_row(ui, p, icons, price, i, now);
+                        offer_row(ui, p, icons, price, i, now, weapon);
                     }
                 });
         }
     }
 }
 
-fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort) {
+fn table_header(ui: &mut Ui, p: Palette, sort: &mut Sort, weapon: bool) {
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
     ui.painter().rect_filled(header, 5., p.edge);
-    let [price, level, quality, account, time] = columns(header);
+    let [price, level, quality, dps, account, time] = columns(header, weapon);
     table_text(ui, level, "iLvl", Align::Center, TEXT);
     table_text(ui, quality, "Кач.", Align::Center, TEXT);
+    if weapon {
+        table_text(ui, dps, "DPS", Align::Center, TEXT);
+    }
     table_text(
         ui,
         account.shrink2(vec2(6., 0.)),
@@ -1309,6 +1334,7 @@ fn offer_row(
     price: &listings::Price,
     i: usize,
     now: chrono::DateTime<chrono::Utc>,
+    weapon: bool,
 ) {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::hover());
     ui.painter().rect_filled(
@@ -1322,7 +1348,7 @@ fn offer_row(
             p.bg
         },
     );
-    let [cost, level, quality, account, time] = columns(row);
+    let [cost, level, quality, dps, account, time] = columns(row, weapon);
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(cost)
@@ -1337,7 +1363,11 @@ fn offer_row(
         level,
         &price.level.map_or("—".into(), |v| v.to_string()),
         Align::Center,
-        TEXT,
+        if price.corrupted {
+            filters::CORRUPTED
+        } else {
+            TEXT
+        },
     );
     table_text(
         ui,
@@ -1346,13 +1376,35 @@ fn offer_row(
         Align::Center,
         TEXT,
     );
-    if !price.description.is_empty() {
+    if weapon {
+        table_text(
+            ui,
+            dps,
+            &price.dps.map_or("—".into(), amount),
+            Align::Center,
+            TEXT,
+        );
+    }
+    let details = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y = 1.;
+        for line in price.description.lines() {
+            if line.ends_with(" (Fractured)") {
+                ui.colored_label(GOLD, line);
+            } else {
+                ui.label(line);
+            }
+        }
+        if price.corrupted {
+            ui.label(bold("Corrupted", 14., filters::CORRUPTED));
+        }
+    };
+    if !price.description.is_empty() || price.corrupted {
         ui.interact(
-            level.union(quality),
+            level.union(quality).union(dps),
             response.id.with("info"),
             Sense::hover(),
         )
-        .on_hover_text(&price.description);
+        .on_hover_ui(details);
     }
     let seller = price.account.as_deref().unwrap_or("—");
     let cell = ui.interact(account, response.id.with("account"), Sense::click());
@@ -1369,9 +1421,9 @@ fn offer_row(
             .on_hover_ui(|ui| {
                 ui.label(bold(name, 14., TEXT));
                 ui.label(hint("Нажмите, чтобы скопировать аккаунт"));
-                if !price.description.is_empty() {
+                if !price.description.is_empty() || price.corrupted {
                     ui.separator();
-                    ui.label(&price.description);
+                    details(ui);
                 }
             })
             .clicked()
@@ -1428,7 +1480,7 @@ impl eframe::App for Checker {
             return;
         }
         self.was_focused = focused;
-        if !self.installing
+        if !self.update_check.installing()
             && !ctx.wants_keyboard_input()
             && let Some(text) = ctx.input(|i| {
                 i.events.iter().find_map(|e| {
@@ -1460,7 +1512,7 @@ impl eframe::App for Checker {
         if self.caption != caption && self.window.set_caption(caption.0, caption.1) {
             self.caption = caption;
         }
-        if self.item.is_none() && !self.choosing_league && !self.installing {
+        if self.item.is_none() && !self.choosing_league && !self.update_check.installing() {
             egui::TopBottomPanel::bottom("footer")
                 .frame(egui::Frame::new().fill(p.bg).inner_margin(16))
                 .show(ctx, |ui| self.settings_footer(ui, p));
@@ -1473,7 +1525,7 @@ impl eframe::App for Checker {
                 bottom: 12,
             }))
             .show(ctx, |ui| {
-                if self.installing {
+                if self.update_check.installing() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(95.);
                         ui.image((self.logo.id(), vec2(116., 116.)));

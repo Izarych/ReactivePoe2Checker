@@ -24,7 +24,10 @@ pub enum Action {
     Settings,
     Text(String),
     Error(String),
-    Checked(Result<Option<crate::update::Release>, String>),
+    Checked {
+        result: Result<Option<crate::update::Release>, String>,
+        notify: bool,
+    },
     Downloaded(Result<crate::update::Prepared, String>),
     Quit,
 }
@@ -115,8 +118,14 @@ impl Window {
     }
 
     pub fn send(&self, action: Action) {
-        let background = matches!(action, Action::Checked(_));
-        let available = matches!(action, Action::Checked(Ok(Some(_))));
+        let background = matches!(action, Action::Checked { .. });
+        let available = matches!(
+            action,
+            Action::Checked {
+                result: Ok(Some(_)),
+                notify: true
+            }
+        );
         let show = !matches!(action, Action::Quit);
         if self.tx.send(action).is_ok() {
             let hwnd = self.handle as HWND;

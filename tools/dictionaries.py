@@ -61,9 +61,8 @@ def priority(text):
     return 10
 
 
-def generate(lang):
-    texts = load(f"{lang}/texts")
-    labels = {
+def labels(lang, texts):
+    return {
         "language": lang,
         "rarity": texts["itemPropertyRarity"],
         "values": {texts["itemPropertyRarity" + key]: key for key in RARITIES},
@@ -77,8 +76,23 @@ def generate(lang):
         "requires": texts["itemPropertyRequires"].rstrip(":： "),
         "tier": texts["itemPropertyMapTier"],
         "corrupted": texts["itemPropertyCorrupted"],
+        "twice_corrupted": texts["itemPropertyTwiceCorrupted"],
+        "mirrored": texts["itemPropertyMirrored"],
+        "aps": texts["itemPropertyAttacksPerSecond"],
+        "crit": texts["itemPropertyCriticalStrikeChance"],
+        "physical": texts["itemPropertyPhysicalDamage"],
+        "elemental": [texts[f"itemProperty{kind}Damage"] for kind in ("Elemental", "Fire", "Cold", "Lightning")],
+        "chaos": texts["itemPropertyChaosDamage"],
+        "prefix": texts["modDescriptionPrefix"].split("#")[0].rstrip(' "«「'),
+        "suffix": texts["modDescriptionSuffix"].split("#")[0].rstrip(' "«「'),
+        "fractured": texts["modDescriptionFractured"].replace("#", "").strip(),
+        "implicit": texts["modDescriptionImplicit"],
         "unidentified": texts["itemPropertyUnidentified"],
     }
+
+
+def generate(lang):
+    texts = load(f"{lang}/texts")
     items = {}
     for local in english if lang == "en" else load(f"{lang}/items"):
         item = local if lang == "en" else next(
@@ -114,7 +128,7 @@ def generate(lang):
     encoded = json.dumps([items, stats], ensure_ascii=False, separators=(",", ":")).encode()
     (OUT / f"{lang}.json.gz").write_bytes(gzip.compress(encoded, mtime=0))
     print(lang, len(items), "items,", len(stats), "stat templates")
-    return labels
+    return labels(lang, texts)
 
 
 if __name__ == "__main__":

@@ -67,6 +67,10 @@ pub struct Price {
     #[serde(skip)]
     pub quality: Option<i16>,
     #[serde(skip)]
+    pub dps: Option<f64>,
+    #[serde(skip)]
+    pub corrupted: bool,
+    #[serde(skip)]
     pub description: String,
 }
 
@@ -74,10 +78,11 @@ pub struct Price {
 fn description(item: &Value) -> String {
     static LINK: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[(?:[^\[\]|]*\|)?([^\[\]]+)\]").unwrap());
-    let mut lines = vec![];
+    let mut lines = String::new();
     for field in ["name", "baseType"] {
         if let Some(text) = item[field].as_str().filter(|s| !s.is_empty()) {
-            lines.push(text);
+            lines.push_str(text);
+            lines.push('\n');
         }
     }
     for key in [
@@ -88,13 +93,22 @@ fn description(item: &Value) -> String {
         "fracturedMods",
     ] {
         if let Some(mods) = item[key].as_array() {
-            lines.extend(
-                mods.iter()
-                    .filter_map(|m| m.as_str().or_else(|| m["description"].as_str())),
-            );
+            for m in mods {
+                if let Some(text) = m.as_str().or_else(|| m["description"].as_str()) {
+                    lines.push_str(text);
+                    // Trade also returns fractured rolls inside explicitMods.
+                    if key == "fracturedMods"
+                        || m["domain"] == "fractured"
+                        || m["flags"]["fractured"] == true
+                    {
+                        lines.push_str(" (Fractured)");
+                    }
+                    lines.push('\n');
+                }
+            }
         }
     }
-    LINK.replace_all(&lines.join("\n"), "$1").into_owned()
+    LINK.replace_all(lines.trim_end(), "$1").into_owned()
 }
 
 fn quality(item: &Value) -> Option<i16> {
@@ -140,6 +154,24 @@ impl Sort {
 }
 
 impl Page {
+    // A listing can change between /search and /fetch. Do not mix the two
+    // corruption states in either the visible rows or the price estimate.
+    fn match_condition(&mut self, query: &Value) {
+        let filters = &query["filters"]["misc_filters"]["filters"];
+        let Some(expected) = filters["corrupted"]["option"].as_str() else {
+            return;
+        };
+        self.result.retain(|row| {
+            row.as_ref().is_some_and(|hit| {
+                corrupted(&hit.item) == (expected == "true")
+                    && !(filters["mirrored"]["option"] == "false"
+                        && (hit.item["duplicated"] == true || hit.item["mirrored"] == true))
+                    && !(filters["sanctified"]["option"] == "false"
+                        && hit.item["sanctified"] == true)
+            })
+        });
+    }
+
     fn prices(mut self, sort: Sort, ids: &[String], rates: &Rates) -> Vec<Price> {
         // Keep the search ranking even if /fetch returns rows in a different order.
         self.result.sort_by_key(|row| {
@@ -161,6 +193,8 @@ impl Page {
                     .filter(|n| !n.trim().is_empty());
                 price.level = hit.item["ilvl"].as_u64().filter(|v| *v > 0);
                 price.quality = quality(&hit.item);
+                price.dps = hit.item["extended"]["dps"].as_f64().filter(|v| *v > 0.);
+                price.corrupted = corrupted(&hit.item);
                 price.description = description(&hit.item);
                 price.exalted = rates
                     .get(&price.currency)
@@ -188,6 +222,10 @@ impl Page {
         // For mixed currencies with missing quotes, keep Trade's price order.
         prices
     }
+}
+
+fn corrupted(item: &Value) -> bool {
+    item["corrupted"] == true || item["twiceCorrupted"] == true
 }
 
 /// Elapsed time is independent of the local UTC offset, including DST changes.
@@ -445,9 +483,10 @@ fn fetch(
     url.query_pairs_mut()
         .append_pair("query", &found.id)
         .append_pair("realm", "poe2");
-    let page: Page = checked(client.get(url).send(), next)?
+    let mut page: Page = checked(client.get(url).send(), next)?
         .json()
         .map_err(|_| "Не удалось получить цены")?;
+    page.match_condition(&request.filters);
     let rates = rates.get(client, &request.league);
     rows.divine_rate = rates.get("divine").copied();
     rows.prices = page.prices(request.sort, ids, rates);
@@ -457,6 +496,46 @@ fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offer_description_marks_fractures_even_in_ordinary_searches() {
+        let text = description(&json!({
+            "baseType":"Vaal Mitts",
+            "explicitMods":[
+                {"description":"+90 to maximum Life","domain":"fractured"},
+                {"description":"13% increased [Attack] Speed","flags":{"fractured":true}},
+                {"description":"+10 to [Dexterity]"}
+            ],
+            "fracturedMods":["Gain 47 Life per enemy killed"]
+        }));
+        assert_eq!(
+            text,
+            "Vaal Mitts\n+90 to maximum Life (Fractured)\n13% increased Attack Speed (Fractured)\n+10 to Dexterity\nGain 47 Life per enemy killed (Fractured)"
+        );
+    }
+
+    #[test]
+    fn prices_ignore_changed_corruption_and_keep_weapon_dps() {
+        let hits = json!({"result":[
+            {"id":"a","item":{"corrupted":true},"listing":{"price":{"amount":5,"currency":"divine"}}},
+            {"id":"b","item":{"extended":{"dps":162.5}},"listing":{"price":{"amount":45,"currency":"divine"}}},
+            {"id":"c","item":{"twiceCorrupted":true},"listing":{"price":{"amount":10,"currency":"divine"}}},
+            {"id":"d","item":{"duplicated":true},"listing":{"price":{"amount":12,"currency":"divine"}}}
+        ]});
+        let prices = |filters: Value| {
+            let mut page: Page = serde_json::from_value(hits.clone()).unwrap();
+            page.match_condition(&json!({"filters":{"misc_filters":{"filters":filters}}}));
+            page.prices(Sort::Cheapest, &[], &Rates::new())
+        };
+        let craft = prices(json!({"corrupted":{"option":"false"},"mirrored":{"option":"false"}}));
+        assert_eq!(craft.len(), 1);
+        assert_eq!(craft[0].amount, 45.);
+        assert_eq!(craft[0].dps, Some(162.5));
+        let bad = prices(json!({"corrupted":{"option":"true"}}));
+        assert_eq!(bad.len(), 2);
+        assert!(bad.iter().all(|p| p.corrupted));
+        assert_eq!(prices(json!({})).len(), 4);
+    }
 
     #[test]
     fn quality_supports_catalysts_and_unmodified_gems() {

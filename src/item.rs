@@ -18,6 +18,17 @@ struct Labels {
     requires: String,
     tier: String,
     corrupted: String,
+    twice_corrupted: String,
+    mirrored: String,
+    aps: String,
+    crit: String,
+    physical: String,
+    elemental: Vec<String>,
+    chaos: String,
+    prefix: String,
+    suffix: String,
+    fractured: String,
+    implicit: String,
     unidentified: String,
 }
 
@@ -87,24 +98,57 @@ pub struct Item {
     pub unique: Option<String>,
     pub scout: Option<u32>,
     pub corrupted: bool,
+    pub pricing: Pricing,
+    craftable: bool,
+    affixes: usize,
     pub stats: Vec<Stat>,
     pub details: Vec<Stat>,
     pub unmatched: Vec<String>,
     pub original: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pricing {
+    Craft,
+    Quick,
+}
+
 pub struct Stat {
     pub label: String,
     pub id: String,
+    explicit_id: Option<String>,
+    pub fractured_only: bool,
     pub selected: bool,
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub value: Option<f64>,
     pub tier: Option<u8>,
+    pub affix: Option<char>,
+    pub inverted: bool,
     pub ranges: Vec<(f64, f64)>,
     pub parts: Vec<(String, Option<u8>)>,
     pub rating: Option<Rating>,
     priority: u8,
+}
+
+pub struct SearchStat<'a> {
+    pub id: &'a str,
+    pub value: Option<f64>,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub inverted: bool,
+}
+
+impl<'a> From<&'a Stat> for SearchStat<'a> {
+    fn from(stat: &'a Stat) -> Self {
+        Self {
+            id: stat.trade_id(),
+            value: stat.value,
+            min: stat.min,
+            max: stat.max,
+            inverted: stat.inverted,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
@@ -128,15 +172,31 @@ impl Stat {
         Self {
             label: line.into(),
             id: id.into(),
+            explicit_id: None,
+            fractured_only: false,
             selected: false,
             min: value,
             max: None,
             value,
             tier: None,
+            affix: None,
+            inverted: false,
             ranges: vec![],
             parts: vec![],
             rating: None,
             priority,
+        }
+    }
+
+    pub fn can_toggle_fracture(&self) -> bool {
+        self.explicit_id.is_some()
+    }
+
+    pub fn trade_id(&self) -> &str {
+        if self.fractured_only {
+            &self.id
+        } else {
+            self.explicit_id.as_deref().unwrap_or(&self.id)
         }
     }
 
@@ -156,6 +216,7 @@ impl Stat {
         }
         if self.parts.is_empty() {
             self.parts.push((self.label.clone(), self.tier.take()));
+            self.affix = None;
         }
         self.parts.push((other.label, other.tier));
         self.ranges.extend(other.ranges);
@@ -206,8 +267,50 @@ impl Stat {
 pub const TOTAL_RES: &str = "pseudo.pseudo_total_elemental_resistance";
 pub const ILVL: &str = "type_filters.ilvl";
 pub const QUALITY: &str = "type_filters.quality";
+pub const EMPTY_PREFIX: &str = "pseudo.pseudo_number_of_empty_prefix_mods";
+pub const EMPTY_SUFFIX: &str = "pseudo.pseudo_number_of_empty_suffix_mods";
 
 impl Item {
+    pub fn selected_modifiers(&self) -> Vec<SearchStat<'_>> {
+        // A fractured hybrid and a regular roll can contribute to the same
+        // explicit total. Keep both editable so a strict search can split them.
+        let mut selected: Vec<SearchStat<'_>> = Vec::new();
+        for stat in self.stats.iter().filter(|s| s.selected) {
+            let filter = SearchStat::from(stat);
+            if let Some(total) = selected.iter_mut().find(|s| s.id == filter.id) {
+                let add = |a: f64, b: f64| ((a + b) * 10000.).round() / 10000.;
+                total.value = total.value.zip(filter.value).map(|(a, b)| add(a, b));
+                total.min = match (total.min, filter.min) {
+                    (Some(a), Some(b)) => Some(add(a, b)),
+                    (a, b) => a.or(b),
+                };
+                total.max = total.max.zip(filter.max).map(|(a, b)| add(a, b));
+            } else {
+                selected.push(filter);
+            }
+        }
+        selected
+    }
+
+    pub fn filter_corruption(&self) -> bool {
+        self.corrupted
+            || matches!(
+                self.rarity.as_str(),
+                "Rare" | "Magic" | "Normal" | "Unique" | "Gem"
+            )
+    }
+
+    pub fn can_craft(&self) -> bool {
+        self.craftable
+    }
+
+    pub fn heading(&self) -> &str {
+        match self.rarity.as_str() {
+            "Rare" | "Magic" | "Normal" => &self.base,
+            _ => &self.title,
+        }
+    }
+
     pub fn use_total_resistance(&mut self) {
         for stat in &mut self.stats {
             if stat.elemental_resistances() > 0 {
@@ -243,9 +346,34 @@ impl Item {
     }
 
     pub fn select_best(&mut self) {
+        // A sparse fractured base is valued for the affix that survives crafting.
+        // A fully rolled item may already be worth more as finished equipment.
+        let sparse = self.affixes <= 3 && self.stats.iter().any(|s| s.id.starts_with("fractured."));
+        let base = self.rarity == "Normal" || (self.rarity == "Magic" && self.affixes <= 1);
+        self.select_mode(if self.can_craft() && (base || sparse) {
+            Pricing::Craft
+        } else {
+            Pricing::Quick
+        });
+    }
+
+    pub fn select_mode(&mut self, mode: Pricing) {
+        self.pricing = if self.can_craft() {
+            mode
+        } else {
+            Pricing::Quick
+        };
         for detail in &mut self.details {
-            detail.selected = false;
+            detail.selected = self.pricing == Pricing::Craft && detail.id == ILVL;
             detail.reset_range();
+        }
+        if self.pricing == Pricing::Craft {
+            for stat in &mut self.stats {
+                stat.selected = stat.id.starts_with("fractured.");
+                stat.fractured_only = stat.selected;
+                stat.reset_range();
+            }
+            return;
         }
         let mut stats = self.stats.iter_mut().collect::<Vec<_>>();
         stats.sort_by_key(|s| {
@@ -254,6 +382,7 @@ impl Item {
             std::cmp::Reverse((badge, s.priority >= 50, s.priority.saturating_add(bonus)))
         });
         for (i, stat) in stats.into_iter().enumerate() {
+            stat.fractured_only = false;
             stat.selected = i < 3
                 && (stat.priority >= 50 || stat.rating.is_some_and(|r| r.badge != Badge::None));
             stat.reset_range();
@@ -280,7 +409,115 @@ fn values(line: &str) -> Vec<f64> {
         .collect()
 }
 
-fn modifier_kind(header: &str) -> &'static str {
+// Some new weapon bases have a Trade name but no class in the embedded data.
+// The game prints the class both in the header and above the weapon's damage.
+fn weapon_class(line: &str) -> Option<&'static str> {
+    let class = line.strip_prefix("Item Class: ").unwrap_or(line);
+    match class.trim_end_matches('s') {
+        "Two Hand Sword" | "Two-Handed Sword" => Some("weapon.twosword"),
+        "One Hand Sword" | "One-Handed Sword" => Some("weapon.onesword"),
+        "Two Hand Axe" | "Two-Handed Axe" => Some("weapon.twoaxe"),
+        "One Hand Axe" | "One-Handed Axe" => Some("weapon.oneaxe"),
+        "Two Hand Mace" | "Two-Handed Mace" => Some("weapon.twomace"),
+        "One Hand Mace" | "One-Handed Mace" => Some("weapon.onemace"),
+        "Dagger" => Some("weapon.dagger"),
+        "Flail" => Some("weapon.flail"),
+        "Claw" => Some("weapon.claw"),
+        "Talisman" => Some("weapon.talisman"),
+        "Fishing Rod" => Some("weapon.rod"),
+        "Bow" => Some("weapon.bow"),
+        "Crossbow" => Some("weapon.crossbow"),
+        "Spear" => Some("weapon.spear"),
+        "Quarterstaff" | "Quarterstave" => Some("weapon.warstaff"),
+        "Wand" => Some("weapon.wand"),
+        "Sceptre" => Some("weapon.sceptre"),
+        "Staff" | "Stave" => Some("weapon.staff"),
+        "Trap" => Some("weapon.trap"),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Weapon {
+    physical: f64,
+    elemental: f64,
+    chaos: f64,
+    aps: Option<f64>,
+    crit: Option<f64>,
+}
+
+impl Weapon {
+    fn property(&mut self, labels: &Labels, key: &str, raw: &str) {
+        static DAMAGE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"([0-9]+)\s*[-–—]\s*([0-9]+)").unwrap());
+        let damage = || {
+            DAMAGE
+                .captures_iter(raw)
+                .filter_map(|m| {
+                    let a = m[1].parse::<u32>().ok()?;
+                    let b = m[2].parse::<u32>().ok()?;
+                    Some((a as f64 + b as f64) / 2.)
+                })
+                .sum::<f64>()
+        };
+        if key == labels.aps {
+            self.aps = values(raw).first().copied();
+        } else if key == labels.crit {
+            self.crit = values(raw).first().copied();
+        } else if key == labels.physical {
+            self.physical = damage();
+        } else if labels.elemental.iter().any(|label| key == label) {
+            self.elemental += damage();
+        } else if key == labels.chaos {
+            self.chaos = damage();
+        }
+    }
+
+    fn details(&self, out: &mut Vec<Stat>) {
+        let Some(speed) = self.aps else { return };
+        for (id, label, value) in [
+            (
+                "equipment_filters.dps",
+                "DPS",
+                (self.physical + self.elemental + self.chaos) * speed,
+            ),
+            (
+                "equipment_filters.pdps",
+                "Физический DPS",
+                self.physical * speed,
+            ),
+            (
+                "equipment_filters.edps",
+                "Стихийный DPS",
+                self.elemental * speed,
+            ),
+            (
+                "equipment_filters.crit",
+                "Шанс критического удара",
+                self.crit.unwrap_or_default(),
+            ),
+            ("equipment_filters.aps", "Атак в секунду", speed),
+        ] {
+            if value > 0. {
+                let value = (value * 100.).round() / 100.;
+                let text = match id {
+                    "equipment_filters.crit" => format!("{value:.2}%"),
+                    "equipment_filters.aps" => format!("{value:.2}"),
+                    _ => value.to_string(),
+                };
+                out.push(Stat::new(&format!("{label}: {text}"), id, Some(value), 0));
+            }
+        }
+    }
+}
+
+fn modifier_kind(header: &str, labels: &Labels) -> &'static str {
+    if header.contains(&labels.fractured) {
+        return "fractured";
+    }
+    if header.contains(&labels.implicit) {
+        return "implicit";
+    }
     let prefix = header.split(['"', '(', '—']).next().unwrap_or_default();
     for word in prefix.split_whitespace() {
         match word {
@@ -297,7 +534,12 @@ fn modifier_kind(header: &str) -> &'static str {
     "explicit"
 }
 
-fn modifier(line: &str, dict: &Dictionary, equipment: bool, header_kind: &str) -> Option<Stat> {
+fn modifier(
+    line: &str,
+    dict: &Dictionary,
+    category: Option<&str>,
+    header_kind: &str,
+) -> Option<Stat> {
     let (text, kind) = line
         .rsplit_once(" (")
         .and_then(|(text, suffix)| Some((text, suffix.strip_suffix(')')?)))
@@ -315,11 +557,32 @@ fn modifier(line: &str, dict: &Dictionary, equipment: bool, header_kind: &str) -
         })
         .unwrap_or((line, header_kind));
     let template = NUMBER.replace_all(text, "#");
-    let choices = dict.1.get(template.as_ref()).or_else(|| dict.1.get(text))?;
+    // The trade API expresses reduced requirements as negative "increased".
+    // Keep positive numbers on screen; reverse the bounds when sending them.
+    let key = match template.as_ref() {
+        "#% reduced Attribute Requirements" => "#% increased Attribute Requirements",
+        "#% уменьшение требований к характеристикам" => {
+            "#% увеличение требований к характеристикам"
+        }
+        template => template,
+    };
+    let choices = dict.1.get(key).or_else(|| dict.1.get(text))?;
+    // On gloves attack speed and accuracy are global. Only weapons roll the
+    // corresponding local modifiers; armour's own defence rolls are local.
+    let weapon_stat = choices
+        .iter()
+        .any(|t| t.0.ends_with(".stat_210067635") || t.0.ends_with(".stat_691932474"));
+    let prefer_local = category.is_some_and(|c| {
+        if weapon_stat {
+            c.starts_with("weapon.")
+        } else {
+            c.starts_with("armour.") && c != "armour.quiver"
+        }
+    });
     let Template(id, weight, local) = choices
         .iter()
         .filter(|t| t.0.split_once('.').is_some_and(|(k, _)| k == kind))
-        .max_by_key(|t| t.2 == equipment)?;
+        .max_by_key(|t| t.2 == prefer_local)?;
     let numbers = values(text);
     let value = match numbers.as_slice() {
         [v] => Some(*v),
@@ -335,6 +598,13 @@ fn modifier(line: &str, dict: &Dictionary, equipment: bool, header_kind: &str) -
         *weight
     };
     let mut stat = Stat::new(line, id, value, priority);
+    if let Some(key) = id.strip_prefix("fractured.") {
+        stat.explicit_id = choices
+            .iter()
+            .find(|t| t.0.strip_prefix("explicit.") == Some(key))
+            .map(|t| t.0.clone());
+    }
+    stat.inverted = key != template;
     if kind != "explicit" && line == text {
         stat.label = format!("{line} ({kind})");
     }
@@ -399,51 +669,76 @@ impl Parser {
                     .map(|(_, e)| e)
             })
         };
+        let body = &lines[end + 1..];
+        let gear = matches!(rarity, "Rare" | "Magic" | "Normal" | "Unique");
+        let mut category = entry.and_then(|e| e.3.clone());
+        if gear && category.is_none() {
+            category = lines[..index]
+                .iter()
+                .chain(body.iter().take(2))
+                .find_map(|line| weapon_class(line))
+                .map(str::to_owned);
+        }
         let mut item = Item {
             language,
             title: title.into(),
             rarity: rarity.into(),
             base: entry.map(|e| e.1.as_str()).unwrap_or(base).into(),
-            category: entry.and_then(|e| e.3.clone()),
+            category,
             unique: is_unique.then(|| entry.map(|e| e.0.as_str()).unwrap_or(title).into()),
             scout: if unidentified || matches!(rarity, "Magic" | "Rare") {
                 None
             } else {
                 entry.and_then(|e| e.2)
             },
-            corrupted: lines.contains(&labels.corrupted.as_str()),
+            corrupted: body.contains(&labels.corrupted.as_str())
+                || body.contains(&labels.twice_corrupted.as_str()),
+            pricing: Pricing::Quick,
+            craftable: false,
+            affixes: 0,
             stats: vec![],
             details: vec![],
             unmatched: vec![],
             original: input.trim().into(),
         };
-        let body = &lines[end + 1..];
         let equipment = item.category.as_deref().is_some_and(|class| {
             class.starts_with("weapon.")
                 || (class.starts_with("armour.") && class != "armour.quiver")
         });
         let mut kind = "explicit";
         let mut tier = None;
+        let mut affix = None;
+        let (mut prefixes, mut suffixes, mut ungrouped) = (0, 0, 0);
+        let mut weapon = Weapon::default();
         let mut group = 0;
         let mut groups = HashMap::new();
         for &raw in body {
             if raw.starts_with("--------") {
                 kind = "explicit";
                 tier = None;
+                affix = None;
                 group = 0;
                 groups.clear();
                 continue;
             }
             if raw.starts_with('{') {
                 group += 1;
-                kind = modifier_kind(raw);
+                kind = modifier_kind(raw, labels);
+                affix = if raw.contains(&labels.prefix) {
+                    prefixes += 1;
+                    Some('P')
+                } else if raw.contains(&labels.suffix) {
+                    suffixes += 1;
+                    Some('S')
+                } else {
+                    None
+                };
                 tier = TIER.captures(raw).and_then(|c| c[1].parse().ok());
                 continue;
             }
             let cleaned = ROLL_RANGE.replace_all(raw, "$1");
             let line = cleaned.as_ref();
             if let Some((key, raw)) = property(line) {
-                let gear = matches!(rarity, "Rare" | "Magic" | "Normal" | "Unique");
                 let field = if key == labels.ilvl {
                     ILVL
                 } else if quality_label(key, &labels.quality) {
@@ -466,6 +761,9 @@ impl Parser {
                 } else if key == labels.level && rarity == "Gem" {
                     "misc_filters.gem_level"
                 } else {
+                    if gear {
+                        weapon.property(labels, key, raw);
+                    }
                     continue;
                 };
                 let value = if field == "equipment_filters.rune_sockets" {
@@ -488,8 +786,16 @@ impl Parser {
                 }
                 continue;
             }
-            if let Some(mut stat) = modifier(line, dict, equipment, kind) {
+            if let Some(mut stat) = modifier(line, dict, item.category.as_deref(), kind) {
                 stat.tier = tier;
+                stat.affix = affix;
+                if affix.is_none()
+                    && stat.id.split_once('.').is_some_and(|(domain, _)| {
+                        matches!(domain, "explicit" | "fractured" | "crafted" | "desecrated")
+                    })
+                {
+                    ungrouped += 1;
+                }
                 stat.ranges = ROLL_RANGE
                     .captures_iter(raw)
                     .filter_map(|c| {
@@ -508,12 +814,49 @@ impl Parser {
                     item.stats.push(stat);
                 }
             } else if NUMBER.is_match(line) && !line.starts_with('(') {
+                if affix.is_none() {
+                    ungrouped += 1;
+                }
                 item.unmatched.push(line.into());
+            }
+        }
+        weapon.details(&mut item.details);
+        let equipment_base = item.category.as_deref().is_some_and(|c| {
+            c.starts_with("armour.") || c.starts_with("weapon.") || c.starts_with("accessory.")
+        });
+        item.affixes = prefixes + suffixes + ungrouped;
+        item.craftable = matches!(rarity, "Normal" | "Magic" | "Rare")
+            && !item.corrupted
+            && !unidentified
+            && !body.contains(&labels.mirrored.as_str())
+            && !body.contains(&"Sanctified")
+            && item.details.iter().any(|d| d.id == ILVL)
+            && (equipment_base
+                || weapon.aps.is_some()
+                || item.category.as_deref() == Some("jewel")
+                || item.stats.iter().any(|s| s.id.starts_with("fractured.")));
+        // Only advanced descriptions distinguish affixes from their multiple lines.
+        if item.craftable && equipment_base && ungrouped == 0 && prefixes + suffixes > 0 {
+            let capacity = if rarity == "Rare" { 3 } else { 1 };
+            for (id, label, count) in [
+                (EMPTY_PREFIX, "Свободные префиксы", prefixes),
+                (EMPTY_SUFFIX, "Свободные суффиксы", suffixes),
+            ] {
+                if count < capacity {
+                    let free = capacity - count;
+                    item.details.push(Stat::new(
+                        &format!("{label}: {free}"),
+                        id,
+                        Some(free as f64),
+                        0,
+                    ));
+                }
             }
         }
         // The game omits the Quality line on unmodified items. Still offer
         // the search control for bases that can be improved.
         let can_improve = equipment
+            || weapon.aps.is_some()
             || matches!(
                 item.category.as_deref(),
                 Some(
@@ -548,6 +891,12 @@ impl Parser {
                 0,
             ));
         }
+        item.details.sort_by_key(|s| match s.id.as_str() {
+            ILVL => 0,
+            "req_filters.lvl" => 1,
+            QUALITY => 2,
+            _ => 3,
+        });
         item.select_best();
         Ok(item)
     }
@@ -556,6 +905,47 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dps_uses_displayed_damage_ranges_and_decimal_attack_speed() {
+        let item = Parser::default()
+            .parse(
+                "Редкость: Редкий\nКлинок\nМеч\n--------\nФизический урон: 90-110\n\
+             Урон от стихий: 2-4, 10-20, 1-3\nУрон хаосом: 10-30\n\
+             Атак в секунду: 1,25 (augmented)\nШанс крит. попадания: 7,5%",
+            )
+            .unwrap();
+        let value = |key| {
+            item.details
+                .iter()
+                .find(|s| s.id == key)
+                .and_then(|s| s.value)
+        };
+        assert_eq!(value("equipment_filters.pdps"), Some(125.));
+        assert_eq!(value("equipment_filters.edps"), Some(25.));
+        assert_eq!(value("equipment_filters.dps"), Some(175.));
+        assert_eq!(value("equipment_filters.crit"), Some(7.5));
+        assert_eq!(value("equipment_filters.aps"), Some(1.25));
+    }
+
+    #[test]
+    fn plain_fractured_text_does_not_invent_open_affix_slots() {
+        let mut parser = Parser::default();
+        let raw = "Rarity: Rare\nGhoul Beak\nGreatsword\n--------\nTwo Hand Sword\nItem Level: 81\n--------\n\
+            +5 to Level of all Melee Skills (fractured)\n35% reduced Attribute Requirements\n--------\nFractured Item";
+        let sword = parser.parse(raw).unwrap();
+        assert_eq!(sword.pricing, Pricing::Craft);
+        assert_eq!(sword.stats[0].trade_id(), "fractured.stat_9187492");
+        assert!(!sword.details.iter().any(|d| d.id.starts_with("pseudo.")));
+        for condition in ["Corrupted", "Mirrored", "Sanctified"] {
+            let locked = parser
+                .parse(&format!("{raw}\n--------\n{condition}"))
+                .unwrap();
+            assert!(!locked.can_craft());
+            assert_eq!(locked.pricing, Pricing::Quick);
+            assert_eq!(locked.stats[0].trade_id(), "explicit.stat_9187492");
+        }
+    }
 
     #[test]
     fn hybrid_life_is_one_filter_with_both_affixes_and_tiers() {

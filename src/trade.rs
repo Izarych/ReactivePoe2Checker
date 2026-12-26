@@ -1,6 +1,6 @@
 use crate::{
     config::{Currency, TradeMode},
-    item::Item,
+    item::{Item, Pricing, SearchStat},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::{Compression, write::GzEncoder};
@@ -26,9 +26,21 @@ pub struct Filters {
     pub whole_class: bool,
     pub rarity: Option<&'static str>,
     pub listed: usize,
+    pub any_corruption: bool,
 }
 
 impl Filters {
+    pub fn preset(&mut self, item: &mut Item, mode: Option<Pricing>) {
+        self.whole_class = false;
+        self.rarity = None;
+        self.any_corruption = false;
+        if let Some(mode) = mode {
+            item.select_mode(mode);
+        } else {
+            item.select_best();
+        }
+    }
+
     pub fn rarity<'a>(&self, item: &'a Item) -> &'a str {
         self.rarity.unwrap_or(&item.rarity)
     }
@@ -50,14 +62,19 @@ impl Filters {
 pub fn query(item: &Item, filters: &Filters, currency: Currency, mode: TradeMode) -> Value {
     let mut fields = json!({});
     let mut stats = Vec::new();
-    for stat in item
-        .stats
-        .iter()
-        .chain(&item.details)
-        .filter(|s| s.selected)
-    {
-        let mut value = stat.min.map_or_else(|| json!({}), |v| json!({"min": v}));
-        if let Some(max) = stat.max {
+    for stat in item.selected_modifiers().into_iter().chain(
+        item.details
+            .iter()
+            .filter(|s| s.selected)
+            .map(SearchStat::from),
+    ) {
+        let (min, max) = if stat.inverted {
+            (stat.max.map(|v| -v), stat.min.map(|v| -v))
+        } else {
+            (stat.min, stat.max)
+        };
+        let mut value = min.map_or_else(|| json!({}), |v| json!({"min": v}));
+        if let Some(max) = max {
             value["max"] = json!(max);
         }
         if let Some((group, key)) = stat.id.split_once('.')
@@ -68,8 +85,13 @@ pub fn query(item: &Item, filters: &Filters, currency: Currency, mode: TradeMode
             stats.push(json!({"id": stat.id, "value": value, "disabled": false}));
         }
     }
-    if item.corrupted {
-        fields["misc_filters"]["filters"]["corrupted"] = json!({"option": "true"});
+    if item.filter_corruption() && !filters.any_corruption {
+        let misc = &mut fields["misc_filters"]["filters"];
+        misc["corrupted"] = json!({"option": item.corrupted.to_string()});
+        if item.pricing == Pricing::Craft {
+            misc["mirrored"] = json!({"option": "false"});
+            misc["sanctified"] = json!({"option": "false"});
+        }
     }
     if currency != Currency::Equivalent {
         fields["trade_filters"]["filters"]["price"] = json!({"option": currency.trade().0});
@@ -121,6 +143,165 @@ mod tests {
     use super::*;
     use crate::item::Parser;
     use std::io::Read;
+
+    fn search(item: &Item, opts: &Filters) -> Value {
+        query(
+            item,
+            opts,
+            Currency::ExaltedDivine,
+            TradeMode::InstantBuyout,
+        )
+    }
+
+    #[test]
+    fn greatsword_prefers_the_craftable_base_and_fixed_mod() {
+        use crate::item::{EMPTY_PREFIX, EMPTY_SUFFIX};
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/greatsword.txt"))
+            .unwrap();
+        assert_eq!(item.heading(), "Greatsword");
+        assert_eq!(item.title, "Ghoul Beak");
+        assert_eq!(item.category.as_deref(), Some("weapon.twosword"));
+        assert_eq!(item.pricing, Pricing::Craft);
+        assert!(item.unmatched.is_empty());
+        let mut opts = Filters::default();
+        let q = search(&item, &opts);
+        assert_eq!(q["type"], "Greatsword");
+        assert!(q["name"].is_null());
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"],
+            json!({"rarity":{"option":"rare"},"ilvl":{"min":81.}})
+        );
+        assert_eq!(
+            q["filters"]["misc_filters"]["filters"],
+            json!({
+                "corrupted":{"option":"false"}, "mirrored":{"option":"false"}, "sanctified":{"option":"false"}
+            })
+        );
+        assert_eq!(
+            q["stats"][0]["filters"],
+            json!([{"id":"fractured.stat_9187492","value":{"min":5.},"disabled":false}])
+        );
+        assert!(q["filters"]["equipment_filters"].is_null());
+        for s in &mut item.details {
+            s.selected = true;
+        }
+        item.stats[2].selected = true;
+        item.stats[2].max = Some(40.);
+        let full = search(&item, &opts);
+        assert_eq!(
+            full["filters"]["equipment_filters"]["filters"],
+            json!({
+                "dps":{"min":162.5}, "pdps":{"min":162.5}, "crit":{"min":7.5}, "aps":{"min":1.}
+            })
+        );
+        let stats = &full["stats"][0]["filters"];
+        assert_eq!(stats[1]["id"], "explicit.stat_3639275092");
+        assert_eq!(stats[1]["value"], json!({"min":-40., "max":-35.}));
+        assert_eq!(stats[2]["id"], EMPTY_PREFIX);
+        assert_eq!(stats[2]["value"]["min"], 3.);
+        assert_eq!(stats[3]["id"], EMPTY_SUFFIX);
+        assert_eq!(stats[3]["value"]["min"], 1.);
+        opts.any_corruption = true;
+        assert!(search(&item, &opts)["filters"]["misc_filters"].is_null());
+        opts.preset(&mut item, Some(Pricing::Quick));
+        let quick = search(&item, &opts);
+        assert_eq!(
+            quick["stats"][0]["filters"][0]["id"],
+            "explicit.stat_9187492"
+        );
+        assert!(quick["filters"]["type_filters"]["filters"]["ilvl"].is_null());
+        opts.preset(&mut item, None);
+        assert_eq!(search(&item, &opts), q);
+    }
+
+    #[test]
+    fn gloves_use_global_attack_speed_and_independent_fracture_filters() {
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/vaal-mitts.txt"))
+            .unwrap();
+        assert_eq!(item.pricing, Pricing::Quick);
+        assert_eq!(item.heading(), "Vaal Mitts");
+        let opts = Filters::default();
+        assert_eq!(item.stats[3].id, "fractured.stat_681332047");
+        let q = search(&item, &opts);
+        let rows = &q["stats"][0]["filters"];
+        assert_eq!(rows[0]["id"], "explicit.stat_3299347043");
+        assert_eq!(rows[1]["id"], "explicit.stat_3032590688");
+        assert_eq!(rows[2]["id"], "explicit.stat_681332047");
+        item.stats[0].fractured_only = true;
+        item.stats[0].min = Some(88.);
+        item.stats[0].max = Some(99.);
+        let mixed = search(&item, &opts);
+        let rows = &mixed["stats"][0]["filters"];
+        assert_eq!(rows[0]["id"], "fractured.stat_3299347043");
+        assert_eq!(rows[0]["value"], json!({"min":88., "max":99.}));
+        assert_eq!(rows[2]["id"], "explicit.stat_681332047");
+        let url = link("Standard", &mixed);
+        let encoded = URL_SAFE_NO_PAD
+            .decode(url.rsplit('/').next().unwrap())
+            .unwrap();
+        let decoded: Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&encoded[..])).unwrap();
+        assert_eq!(decoded, mixed);
+        item.select_best();
+        assert_eq!(search(&item, &opts), q);
+    }
+
+    #[test]
+    fn ordinary_life_search_combines_fractured_and_regular_contributions() {
+        let mut item = Parser::default()
+            .parse(
+                "Rarity: Rare\nVictory Touch\nVaal Mitts\n--------\n\
+             { Fractured Prefix Modifier (Tier: 3) }\n+31 to maximum Life\n\
+             { Prefix Modifier (Tier: 1) }\n+144 to maximum Life",
+            )
+            .unwrap();
+        let opts = Filters::default();
+        let q = search(&item, &opts);
+        assert_eq!(
+            q["stats"][0]["filters"],
+            json!([
+                {"id":"explicit.stat_3299347043","value":{"min":175.},"disabled":false}
+            ])
+        );
+        item.stats[0].fractured_only = true;
+        let q = search(&item, &opts);
+        assert_eq!(
+            q["stats"][0]["filters"],
+            json!([
+                {"id":"fractured.stat_3299347043","value":{"min":31.},"disabled":false},
+                {"id":"explicit.stat_3299347043","value":{"min":144.},"disabled":false}
+            ])
+        );
+    }
+
+    #[test]
+    fn match_corruption_unless_removed_and_skip_currency() {
+        let mut parser = Parser::default();
+        for text in [
+            "Rarity: Rare\nGreatsword\n--------\nCorrupted",
+            "Rarity: Gem\nFireball\n--------\nTwice Corrupted",
+            "Редкость: Редкий\nПерчатки\n--------\nОсквернено",
+            "Редкость: Редкий\nПерчатки\n--------\nДважды осквернено",
+        ] {
+            let item = parser.parse(text).unwrap();
+            assert!(item.corrupted && !item.can_craft());
+            let mut opts = Filters::default();
+            assert_eq!(
+                search(&item, &opts)["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+                "true"
+            );
+            opts.any_corruption = true;
+            assert!(
+                search(&item, &opts)["filters"]["misc_filters"]["filters"]["corrupted"].is_null()
+            );
+        }
+        let currency = parser
+            .parse("Rarity: Currency\nDivine Orb\n--------\n")
+            .unwrap();
+        assert!(search(&currency, &Filters::default())["filters"]["misc_filters"].is_null());
+    }
 
     #[test]
     fn switching_rarity_and_base_keeps_level_and_listing_filters() {
