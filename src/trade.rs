@@ -475,6 +475,56 @@ mod tests {
     }
 
     #[test]
+    fn rite_of_passage_prices_the_rolled_spirit_and_duration() {
+        let mut parser = Parser::default();
+        let mut opts = Filters::default();
+        let text = include_str!("../examples/rite-of-passage.txt");
+        let mut item = parser.parse(text).unwrap();
+        assert_eq!(item.stats.len(), 2);
+        assert_eq!(item.stats[0].id, "implicit.stat_4010341289");
+        let q = search(&item, &opts);
+        assert_eq!(q["name"], "Rite of Passage");
+        assert_eq!(q["type"], "Golden Charm");
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"],
+            json!({"rarity":{"option":"unique"}})
+        );
+        assert_eq!(
+            q["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
+        assert_eq!(
+            q["stats"][0]["filters"],
+            json!([
+                {"id":"explicit.stat_2839557359","value":{"min":18.},"disabled":false}
+            ])
+        );
+        item.stats[0].selected = true;
+        item.relax_selected();
+        let relaxed = search(&item, &opts);
+        assert_eq!(relaxed["stats"][0]["filters"][1]["value"]["min"], 16.);
+        opts.preset(&mut item, None);
+        assert_eq!(search(&item, &opts), q);
+
+        let other = text.replace("Cat for 18", "Owl for 14(10-20)");
+        let owl = parser.parse(&other).unwrap();
+        assert_eq!(
+            search(&owl, &opts)["stats"][0]["filters"],
+            json!([
+                {"id":"explicit.stat_300107724","value":{"min":14.},"disabled":false}
+            ])
+        );
+        let ru = parser
+            .parse(
+                "Редкость: Уникальный\nОбряд инициации\nЗолотой оберег\n--------\n\
+            15% повышение редкости найденных предметов\n--------\n\
+            Наделяет одержимостью духа кошки на 18 секунд(-ы) при использовании",
+            )
+            .unwrap();
+        assert_eq!(search(&ru, &opts), q);
+    }
+
+    #[test]
     fn massive_mitts_quick_price_compares_gloves_with_identical_thresholds() {
         let mut item = Parser::default()
             .parse(include_str!("../examples/massive-mitts.txt"))

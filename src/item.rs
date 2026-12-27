@@ -505,6 +505,19 @@ fn quality_label(key: &str, label: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.trim_start().starts_with(['(', '（']))
 }
 
+// Trade lists these base effects under utilityMods, without a searchable
+// hash. The clipboard uses the same text as an explicit equipment roll.
+fn charm_effect(base: &str) -> Option<&'static str> {
+    match base {
+        "Golden Charm" => Some("explicit.stat_3917489142"),
+        "Ruby Charm" => Some("explicit.stat_3372524247"),
+        "Sapphire Charm" => Some("explicit.stat_4220027924"),
+        "Topaz Charm" => Some("explicit.stat_1671376347"),
+        "Amethyst Charm" => Some("explicit.stat_2923486259"),
+        _ => None,
+    }
+}
+
 pub(crate) fn values(line: &str) -> Vec<f64> {
     NUMBER
         .find_iter(line)
@@ -836,6 +849,7 @@ impl Parser {
         let mut weapon = Weapon::default();
         let mut group = 0;
         let mut groups = HashMap::new();
+        let mut utility = charm_effect(&item.base);
         for &raw in body {
             if raw.starts_with("--------") {
                 kind = "explicit";
@@ -920,6 +934,18 @@ impl Parser {
                 continue;
             }
             if let Some(mut stat) = modifier(line, dict, item.category.as_deref(), kind) {
+                if affix.is_none() && utility == Some(stat.id.as_str()) {
+                    utility = None;
+                    continue;
+                }
+                // The explicit roll on Rite of Passage identifies the spirit
+                // by Trade ID and its duration by value, in every language.
+                if item.unique.as_deref() == Some("Rite of Passage")
+                    && stat.id.starts_with("explicit.")
+                    && stat.value.is_some()
+                {
+                    stat.priority = 100;
+                }
                 stat.tier = tier;
                 stat.affix = affix;
                 if affix.is_none()
@@ -1427,6 +1453,39 @@ mod tests {
         assert_eq!(item.stats[1].id, "explicit.stat_3372524247");
         assert_eq!(item.stats[0].min, Some(85.0));
         assert_eq!(item.scout, None);
+    }
+
+    #[test]
+    fn charm_effects_are_excluded_from_modifiers_and_resistance_totals() {
+        let mut parser = Parser::default();
+        for (base, effect) in [
+            ("Golden Charm", "15% increased Rarity of Items found"),
+            ("Ruby Charm", "+25% to Fire Resistance"),
+            ("Sapphire Charm", "+25% to Cold Resistance"),
+            ("Topaz Charm", "+25% to Lightning Resistance"),
+            ("Amethyst Charm", "+18% to Chaos Resistance"),
+        ] {
+            let text = format!(
+                "Rarity: Magic\n{base}\n--------\n{effect}\n--------\nGains 0.15 Charges per Second"
+            );
+            let item = parser.parse(&text).unwrap();
+            assert_eq!(item.stats.len(), 1, "{base}");
+            assert_eq!(item.stats[0].id, "explicit.stat_1873752457");
+            assert!(!item.details.iter().any(Stat::is_total));
+        }
+        let gloves = parser
+            .parse(
+                "Rarity: Rare\nMassive Mitts\n--------\n\
+                 15% increased Rarity of Items found\n+25% to Fire Resistance",
+            )
+            .unwrap();
+        assert_eq!(gloves.selected_modifiers().len(), 2);
+        assert!(
+            gloves
+                .details
+                .iter()
+                .any(|d| d.id == TOTAL_RES && d.value == Some(25.))
+        );
     }
 
     #[test]

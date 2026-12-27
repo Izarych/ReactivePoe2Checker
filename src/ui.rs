@@ -857,20 +857,17 @@ impl Checker {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 2.;
             let item = self.item.as_ref().unwrap();
-            ui.horizontal(|ui| {
-                let width = ui.available_width() - 155.;
-                ui.allocate_ui_with_layout(
-                    vec2(width, 28.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.set_width(width);
+            // Reserve the actual price width before truncating a long item name.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 28.),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    self.preview(ui, item, p);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         stats_changed = filters::heading(ui, item, &self.filters);
-                    },
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.preview(ui, item, p)
-                });
-            });
+                    });
+                },
+            );
             if stats_changed {
                 self.filters.toggle_base(item);
             }
