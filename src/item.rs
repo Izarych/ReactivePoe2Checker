@@ -358,6 +358,12 @@ impl Item {
         self.craftable
     }
 
+    pub fn is_equipment(&self) -> bool {
+        self.category.as_deref().is_some_and(|c| {
+            c.starts_with("armour.") || c.starts_with("weapon.") || c.starts_with("accessory.")
+        })
+    }
+
     pub fn heading(&self) -> &str {
         match self.rarity.as_str() {
             "Rare" | "Magic" | "Normal" => &self.base,
@@ -948,9 +954,7 @@ impl Parser {
             }
         }
         weapon.details(&mut item.details);
-        let equipment_base = item.category.as_deref().is_some_and(|c| {
-            c.starts_with("armour.") || c.starts_with("weapon.") || c.starts_with("accessory.")
-        });
+        let equipment_base = item.is_equipment();
         item.affixes = prefixes + suffixes + ungrouped;
         item.craftable = matches!(rarity, "Normal" | "Magic" | "Rare")
             && !item.corrupted

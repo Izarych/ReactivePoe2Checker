@@ -23,7 +23,7 @@ pub const LISTED: [(&str, &str); 10] = [
 
 #[derive(Default)]
 pub struct Filters {
-    pub whole_class: bool,
+    class_override: Option<bool>,
     pub rarity: Option<&'static str>,
     pub listed: usize,
     pub any_corruption: bool,
@@ -32,8 +32,21 @@ pub struct Filters {
 }
 
 impl Filters {
+    pub fn whole_class(&self, item: &Item) -> bool {
+        if item.category.is_none() || item.unique.is_some() {
+            return false;
+        }
+        self.class_override.unwrap_or_else(|| {
+            item.pricing == Pricing::Quick && item.rarity == "Rare" && item.is_equipment()
+        })
+    }
+
+    pub fn toggle_base(&mut self, item: &Item) {
+        self.class_override = Some(!self.whole_class(item));
+    }
+
     pub fn preset(&mut self, item: &mut Item, mode: Option<Pricing>) {
-        self.whole_class = false;
+        self.class_override = None;
         self.rarity = None;
         self.any_corruption = false;
         if let Some(mode) = mode {
@@ -129,7 +142,7 @@ pub fn query(item: &Item, filters: &Filters, currency: Currency, mode: TradeMode
     if filters.listed > 0 {
         fields["trade_filters"]["filters"]["indexed"] = json!({"option":LISTED[filters.listed].0});
     }
-    let exact_base = !filters.whole_class || item.category.is_none();
+    let exact_base = !filters.whole_class(item);
     if !exact_base && let Some(category) = &item.category {
         fields["type_filters"]["filters"]["category"] = json!({"option":category});
     }
@@ -237,7 +250,7 @@ mod tests {
         assert_eq!(tuned["stats"][0]["filters"], json!([]));
         opts.preset(&mut item, Some(Pricing::Quick));
         assert!(search(&item, &opts)["filters"]["equipment_filters"].is_null());
-        opts.whole_class = true;
+        opts.toggle_base(&item);
         opts.set_rarity(&mut item, "Rare");
         opts.preset(&mut item, Some(Pricing::Craft));
         assert_eq!(search(&item, &opts), q);
@@ -462,11 +475,86 @@ mod tests {
     }
 
     #[test]
+    fn massive_mitts_quick_price_compares_gloves_with_identical_thresholds() {
+        let mut item = Parser::default()
+            .parse(include_str!("../examples/massive-mitts.txt"))
+            .unwrap();
+        let mut opts = Filters::default();
+        assert_eq!(item.pricing, Pricing::Quick);
+        assert_eq!(item.heading(), "Massive Mitts");
+        let initial = search(&item, &opts);
+        assert!(initial.get("type").is_none());
+        assert_eq!(
+            initial["filters"]["type_filters"]["filters"],
+            json!({
+                "category":{"option":"armour.gloves"},"rarity":{"option":"rare"}
+            })
+        );
+        item.select_total(crate::item::TOTAL_RES, true);
+        let wide = search(&item, &opts);
+        assert!(wide.get("type").is_none());
+        assert_eq!(wide["filters"], initial["filters"]);
+        assert_eq!(
+            wide["filters"]["misc_filters"]["filters"]["corrupted"]["option"],
+            "false"
+        );
+        assert_eq!(
+            wide["stats"][0]["filters"],
+            json!([
+                {"id":"explicit.stat_1754445556","value":{"min":19.5},"disabled":false},
+                {"id":"explicit.stat_1573130764","value":{"min":34.5},"disabled":false},
+                {"id":"explicit.stat_3032590688","value":{"min":7.5},"disabled":false},
+                {"id":crate::item::TOTAL_RES,"value":{"min":69.},"disabled":false}
+            ])
+        );
+        opts.toggle_base(&item);
+        let exact = search(&item, &opts);
+        assert_eq!(exact["type"], "Massive Mitts");
+        assert!(
+            exact["filters"]["type_filters"]["filters"]
+                .get("category")
+                .is_none()
+        );
+        assert_eq!(exact["stats"], wide["stats"]);
+        opts.toggle_base(&item);
+        assert_eq!(search(&item, &opts), wide);
+        opts.preset(&mut item, Some(Pricing::Craft));
+        assert_eq!(search(&item, &opts)["type"], "Massive Mitts");
+        opts.preset(&mut item, Some(Pricing::Quick));
+        assert!(opts.whole_class(&item));
+        opts.toggle_base(&item);
+        opts.preset(&mut item, None);
+        assert!(opts.whole_class(&item));
+    }
+
+    #[test]
+    fn quick_price_uses_the_rare_equipment_class_even_without_modifiers() {
+        let mut parser = Parser::default();
+        let opts = Filters::default();
+        let gloves = parser
+            .parse("Rarity: Rare\nMassive Mitts\n--------\nUnidentified")
+            .unwrap();
+        let q = search(&gloves, &opts);
+        assert!(q.get("type").is_none());
+        assert_eq!(
+            q["filters"]["type_filters"]["filters"],
+            json!({
+                "category":{"option":"armour.gloves"},"rarity":{"option":"rare"}
+            })
+        );
+        let unknown = parser
+            .parse("Rarity: Rare\nUnknown Base\n--------\n+145 to maximum Life")
+            .unwrap();
+        assert_eq!(search(&unknown, &opts)["type"], "Unknown Base");
+    }
+
+    #[test]
     fn switching_rarity_and_base_keeps_level_and_listing_filters() {
         let mut item = Parser::default()
             .parse(include_str!("../examples/talons.txt"))
             .unwrap();
         let mut opts = Filters::default();
+        opts.toggle_base(&item);
         let search = |item: &Item, opts: &Filters| {
             query(
                 item,
@@ -495,7 +583,7 @@ mod tests {
             }
         }
         opts.listed = 4;
-        opts.whole_class = true;
+        opts.toggle_base(&item);
         opts.set_rarity(&mut item, "Magic");
         let magic = search(&item, &opts);
         assert_eq!(item.rarity, "Rare");
@@ -522,8 +610,10 @@ mod tests {
         );
         opts.set_rarity(&mut item, "Any");
         assert!(search(&item, &opts)["filters"]["type_filters"]["filters"]["rarity"].is_null());
+        opts = Filters::default();
         item.select_best();
-        assert_eq!(search(&item, &Filters::default()), original);
+        opts.toggle_base(&item);
+        assert_eq!(search(&item, &opts), original);
     }
 
     #[test]
@@ -688,14 +778,11 @@ mod tests {
         quality.selected = true;
         quality.min = Some(15.);
         quality.max = Some(19.);
+        let mut exact = Filters::default();
+        exact.toggle_base(&item);
         let url = link(
             "Test League",
-            &query(
-                &item,
-                &Filters::default(),
-                Currency::Divine,
-                TradeMode::InPerson,
-            ),
+            &query(&item, &exact, Currency::Divine, TradeMode::InPerson),
         );
         assert!(url.starts_with("https://pathofexile2.com/trade/search/poe2/Test%20League/H4sI"));
         let data = URL_SAFE_NO_PAD
@@ -722,10 +809,7 @@ mod tests {
         assert!(req["name"].is_null());
         let wide = query(
             &item,
-            &Filters {
-                whole_class: true,
-                ..Default::default()
-            },
+            &Filters::default(),
             Currency::Equivalent,
             TradeMode::default(),
         );

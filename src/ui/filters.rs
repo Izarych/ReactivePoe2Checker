@@ -244,18 +244,14 @@ fn base_control(ui: &mut Ui, stat: &mut Stat, p: Palette, width: f32) -> bool {
 }
 
 pub(super) fn heading(ui: &mut Ui, item: &Item, filters: &Filters) -> bool {
-    let title = if filters.whole_class {
-        "Весь класс"
-    } else {
-        item.heading()
-    };
-    let text = bold(title, 19., color(filters.rarity(item)));
+    let text = bold(item.heading(), 19., color(filters.rarity(item)));
     if item.category.is_none() || item.unique.is_some() {
         ui.add(egui::Label::new(text).truncate())
             .on_hover_text(&item.original);
         return false;
     }
-    let response = if item.pricing == Pricing::Craft && !filters.whole_class {
+    let whole_class = filters.whole_class(item);
+    let response = if !whole_class {
         let selection = ui.visuals().selection;
         ui.spacing_mut().button_padding = vec2(6., 1.);
         ui.add(
@@ -265,17 +261,27 @@ pub(super) fn heading(ui: &mut Ui, item: &Item, filters: &Filters) -> bool {
                 .stroke((1., selection.stroke.color.gamma_multiply(0.65))),
         )
     } else {
-        ui.add(
-            egui::Label::new(text)
-                .truncate()
-                .sense(egui::Sense::click()),
-        )
+        let name = ui
+            .scope(|ui| {
+                ui.set_max_width((ui.available_width() - 84.).max(40.));
+                ui.add(
+                    egui::Label::new(text)
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+            })
+            .inner;
+        let badge = ui.add(egui::Button::new(hint("Весь класс")).frame(false));
+        name.union(badge)
     };
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_ui(|ui| {
-            ui.label(if filters.whole_class {
-                format!("Искать только {}", item.base)
+            ui.label(if whole_class {
+                format!(
+                    "Поиск по всему классу. Нажмите, чтобы искать только {}.",
+                    item.base
+                )
             } else {
                 "Поиск по точной базе. Нажмите для поиска по всему классу.".into()
             });

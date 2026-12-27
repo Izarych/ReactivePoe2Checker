@@ -756,6 +756,7 @@ impl Checker {
             && item.pricing != Pricing::Craft
             && !item.stats.iter().any(|s| s.selected && s.exact_source)
             && !(item.corrupted && !self.filters.any_corruption);
+        let mut minimum = None;
         let (label, tip) = if item.exchange_id().is_some()
             && !self.filters.regular_search
             && let Some(Ok(value)) = &self.quote
@@ -767,6 +768,9 @@ impl Checker {
         } else if let State::Done(rows) = &self.search.state
             && let Some(label) = listing_price(rows, false)
         {
+            if self.sort == Sort::Cheapest && item.exchange_id().is_none() {
+                minimum = listing_price(rows, true).map(|(text, _)| text);
+            }
             (
                 label,
                 format!("Медиана цен · объявлений: {}", rows.prices.len()),
@@ -793,7 +797,7 @@ impl Checker {
                     if q.approximate {
                         "Приблизительно по доступным свойствам. На Trade учитываются все фильтры."
                     } else {
-                        "Точная база и осквернение применяются в поиске."
+                        "Ограничения по базе и осквернению применяются на Trade."
                     }
                 ),
             )
@@ -816,6 +820,12 @@ impl Checker {
             } else {
                 tip
             });
+        if let Some(minimum) = minimum {
+            ui.add(egui::Label::new(hint(&minimum)).truncate())
+                .on_hover_text(format!(
+                    "{minimum} · самая низкая цена среди показанных предложений"
+                ));
+        }
     }
 
     fn item_ui(&mut self, ui: &mut Ui, p: Palette) {
@@ -862,7 +872,7 @@ impl Checker {
                 });
             });
             if stats_changed {
-                self.filters.whole_class = !self.filters.whole_class;
+                self.filters.toggle_base(item);
             }
             stats_changed |= filters::item(ui, self.item.as_mut().unwrap(), &mut self.filters, p);
         });

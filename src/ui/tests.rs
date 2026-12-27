@@ -574,7 +574,7 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 card(p).inner_margin(9).show(ui, |ui| {
                     if filters::heading(ui, &item, &filters) {
-                        filters.whole_class = !filters.whole_class;
+                        filters.toggle_base(&item);
                     }
                     filters::item(ui, &mut item, &mut filters, p);
                 });
@@ -622,8 +622,12 @@ fn price_check_controls_update_the_query_and_copy_the_seller() {
     assert_eq!(quality(&click("Задать", Primary).1), exact_quality);
     click("Готово", Primary);
     let ilvl = |q: &serde_json::Value| q["filters"]["type_filters"]["filters"]["ilvl"].clone();
-    assert!(click("Hardened Bracers", Primary).1["type"].is_null());
     assert_eq!(click("Весь класс", Primary).1["type"], "Hardened Bracers");
+    assert!(click("Hardened Bracers", Primary).1["type"].is_null());
+    assert_eq!(
+        click("Hardened Bracers", Primary).1["type"],
+        "Hardened Bracers"
+    );
     assert_eq!(ilvl(&click("iLvl", Primary).1)["min"], 82.);
     assert!(ilvl(&click("≥82", Primary).1).is_null());
     assert_eq!(ilvl(&click("+", Primary).1)["min"], 83.);

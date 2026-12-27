@@ -1,0 +1,22 @@
+Item Class: Gloves
+Rarity: Rare
+Massive Mitts
+--------
+Armour: 187
+--------
+Requires: Level 80
+--------
+Item Level: 81
+--------
+{ Prefix Modifier (Tier: 4) }
+Adds 1 to 38 Lightning damage to Attacks
+{ Prefix Modifier (Tier: 1) }
+Adds 25 to 44 Fire damage to Attacks
+{ Prefix Modifier (Tier: 5) }
+Adds 6 to 9 Physical Damage to Attacks
+{ Suffix Modifier (Tier: 3) }
+Gain 24 Mana per enemy killed
+{ Suffix Modifier (Tier: 2) }
++40% to Lightning Resistance
+{ Suffix Modifier (Tier: 4) }
++29% to Cold Resistance
